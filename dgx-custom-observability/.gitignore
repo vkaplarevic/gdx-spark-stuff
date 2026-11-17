@@ -1,0 +1,66 @@
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Virtual environments
+venv/
+.venv/
+env/
+ENV/
+env.bak/
+venv.bak/
+
+# Testing and linting
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# Metrics outputs and temporary files
+output/
+*.prom
+*.tmp
+*.log
+logs/
+test_output/
+metrics_output/
+
+# Persistent data volumes (if mounted to local directories)
+prometheus_data/
+grafana_data/
+textfile_metrics/
+
+# Environment and local overrides
+.env
+.env.local
+docker-compose.override.yml
+docker-compose.override.yaml
+
+# IDE and OS artifacts
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~

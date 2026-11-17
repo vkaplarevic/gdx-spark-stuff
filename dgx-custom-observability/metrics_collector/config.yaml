@@ -1,0 +1,14 @@
+output_path: /output/custom_metrics.prom
+
+logging:
+  level: INFO
+
+collectors:
+  cpu:
+    enabled: true
+    per_cpu: true
+    sample_interval_sec: 1.0
+  memory:
+    enabled: true
+  gpu:
+    enabled: true

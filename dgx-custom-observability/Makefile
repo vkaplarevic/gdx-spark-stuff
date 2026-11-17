@@ -1,0 +1,62 @@
+.DEFAULT_GOAL := help
+
+# Image configuration
+IMAGE_NAME ?= dgx-metrics-collector
+IMAGE_TAG  ?= latest
+IMAGE      := $(IMAGE_NAME):$(IMAGE_TAG)
+
+# Paths
+DOCKERFILE := metrics_collector/Dockerfile
+CONTEXT    := metrics_collector
+
+export IMAGE_NAME
+export IMAGE_TAG
+export IMAGE
+
+.PHONY: help build build-nc run run-once test up down restart logs status clean
+
+help: ## Show this help message
+	@echo "Usage: make [target]"
+	@echo ""
+	@echo "Targets for building and running the Docker image:"
+	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
+
+build: ## Build the metrics collector Docker image
+	@echo "==> Building Docker image: $(IMAGE)"
+	docker build -t $(IMAGE) -f $(DOCKERFILE) $(CONTEXT)
+
+build-nc: ## Build the Docker image without cache
+	@echo "==> Building Docker image without cache: $(IMAGE)"
+	docker build --no-cache -t $(IMAGE) -f $(DOCKERFILE) $(CONTEXT)
+
+run: ## Run standalone metrics collector with GPU/CDI auto-fallback
+	./run_docker.sh run
+
+run-once: ## Execute a single one-off metrics collection pass with GPU/CDI auto-fallback
+	./run_docker.sh run-once
+
+test: ## Run local Python unit tests
+	@echo "==> Running unit tests"
+	python3 -m unittest discover -s metrics_collector/tests
+
+up: ## Start the full observability stack (with automatic GPU/CDI check & fallback)
+	./run_docker.sh compose-up
+
+down: ## Stop and remove the docker compose stack
+	@echo "==> Stopping full stack"
+	docker compose -f docker-compose.yaml -f docker-compose.gpu.yaml down 2>/dev/null || docker compose -f docker-compose.yaml down
+
+restart: ## Restart the entire stack
+	$(MAKE) down
+	$(MAKE) up
+
+logs: ## Follow live logs from the metrics collector cron container
+	docker compose logs -f metrics-collector
+
+status: ## Show status of running containers
+	docker compose ps
+
+clean: ## Remove built image and untagged dangling images
+	@echo "==> Cleaning images"
+	-docker rmi $(IMAGE)
+	-docker image prune -f
