@@ -36,6 +36,8 @@ An observability platform tailored for a home headless DGX / GPU server, combini
 
 ## 2. The Metrics Collector (1-Minute Cron)
 
+The purpose of **Metrics Collector** is to log basic system level metrics (CPU, Memory, GPU, and later something else) to prometheus directly anbd as a consequence make it visible in grafana.
+
 ### How the Cron Job Works
 - The Docker container runs standard Linux `cron` in the foreground (`cron -f`).
 - The crontab (`/etc/cron.d/metrics_cron`) executes every minute:
