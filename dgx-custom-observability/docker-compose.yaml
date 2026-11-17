@@ -1,36 +1,75 @@
+# ==============================================================================
+# DGX & Host Observability Stack (Prometheus, Node Exporter, Grafana, Collector)
+#
+# Data Flow & Volume Connections:
+#   1. [metrics-collector] (runs 1-min cron) collects CPU, Memory, and GPU stats.
+#      --> Writes atomically to '/output/custom_metrics.prom' inside shared volume 'textfile_metrics'.
+#   2. [node-exporter] mounts 'textfile_metrics' at '/var/lib/node_exporter/textfile:ro'.
+#      --> Merges custom .prom metrics with host OS metrics from /proc and /sys.
+#      --> Exposes all metrics over HTTP at port 9100 (/metrics).
+#   3. [prometheus] scrapes 'http://node-exporter:9100/metrics' every 15s.
+#      --> Persists time-series blocks into the 'prometheus_data' named volume.
+#   4. [grafana] connects to 'http://prometheus:9090' via pre-provisioned datasource.
+#      --> Renders turnkey DGX dashboards and persists UI state in 'grafana_data'.
+# ==============================================================================
+
 services:
+  # ----------------------------------------------------------------------------
+  # Prometheus: Time-Series Database (TSDB) & Metrics Scraper
+  # ----------------------------------------------------------------------------
   prometheus:
     image: prom/prometheus:latest
     container_name: prometheus
     restart: unless-stopped
     ports:
-      - "9090:9090"
+      - "9090:9090" # Web UI and PromQL API
     volumes:
+      # Bind Mount (Host -> Container):
+      # Mounts the Prometheus scrape configuration file in read-only mode.
+      # Changes to this file take effect via hot-reload without rebuilding the container.
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+
+      # Named Volume (prometheus_data -> /prometheus):
+      # Persists all time-series sample data (TSDB blocks, WAL, and index) across container restarts.
       - prometheus_data:/prometheus
     command:
       - '--config.file=/etc/prometheus/prometheus.yml'
       - '--storage.tsdb.path=/prometheus'
+      # Enables HTTP reload endpoint (POST /-/reload) for zero-downtime config updates
       - '--web.enable-lifecycle'
 
+  # ----------------------------------------------------------------------------
+  # Node Exporter: Hardware & OS Metrics Collector for Prometheus
+  # ----------------------------------------------------------------------------
   node-exporter:
     image: prom/node-exporter:latest
     container_name: node-exporter
     restart: unless-stopped
+    # Uses host PID namespace so it can inspect all processes running on the host system
     pid: host
     ports:
-      - "9100:9100"
+      - "9100:9100" # Exposes /metrics endpoint scraped by Prometheus
     volumes:
+      # Host System Bind Mounts (Read-Only):
+      # Grants access to host kernel and hardware metrics (CPU ticks, RAM, network, disk)
       - /proc:/host/proc:ro
       - /sys:/host/sys:ro
       - /:/rootfs:ro
+
+      # Shared Named Volume (Reader Side):
+      # Connects to 'metrics-collector'. Node exporter scans this directory for any
+      # '*.prom' files and exposes their metric families at http://node-exporter:9100/metrics.
       - textfile_metrics:/var/lib/node_exporter/textfile:ro
     command:
       - '--path.procfs=/host/proc'
       - '--path.sysfs=/host/sys'
       - '--collector.filesystem.ignored-mount-points=^/(sys|proc|dev|host|etc)($$|/)'
+      # Enables textfile collector scanning /var/lib/node_exporter/textfile/*.prom
       - '--collector.textfile.directory=/var/lib/node_exporter/textfile'
 
+  # ----------------------------------------------------------------------------
+  # Metrics Collector: 1-Minute Scheduled Host & GPU Telemetry Exporter
+  # ----------------------------------------------------------------------------
   metrics-collector:
     image: ${IMAGE:-dgx-metrics-collector:latest}
     build:
@@ -38,32 +77,67 @@ services:
       dockerfile: Dockerfile
     container_name: metrics-collector
     restart: unless-stopped
+    # Uses host PID namespace so psutil sees true physical host CPU/memory without cgroup limits
     pid: host
     volumes:
+      # Shared Named Volume (Writer Side):
+      # Mounted at '/output'. The 1-minute cron job writes 'custom_metrics.prom' here.
+      # Because this is the same volume mounted in node-exporter, files are instantly shared.
       - textfile_metrics:/output
+
+      # Host System Bind Mounts (Read-Only):
+      # Allows psutil and system queries to inspect host hardware parameters
       - /proc:/host/proc:ro
       - /sys:/host/sys:ro
+
+      # Configuration Bind Mount:
+      # Allows modifying collection intervals or enabling/disabling collectors without rebuilding
       - ./metrics_collector/config.yaml:/app/config.yaml:ro
+    # NOTE: GPU device reservations (NVIDIA Container Toolkit / CDI) are defined
+    # in 'docker-compose.gpu.yaml' so this base configuration runs safely on any host.
     depends_on:
       - node-exporter
 
+  # ----------------------------------------------------------------------------
+  # Grafana: Interactive Visualization & Dashboards
+  # ----------------------------------------------------------------------------
   grafana:
     image: grafana/grafana:latest
     container_name: grafana
     restart: unless-stopped
     ports:
-      - "3000:3000"
+      - "3000:3000" # Web UI accessible at http://<server-ip>:3000
     environment:
       - GF_SECURITY_ADMIN_USER=admin
       - GF_SECURITY_ADMIN_PASSWORD=admin
       - GF_USERS_ALLOW_SIGN_UP=false
     volumes:
+      # Named Volume (grafana_data -> /var/lib/grafana):
+      # Persists user dashboards, settings, and internal SQLite database across restarts
       - grafana_data:/var/lib/grafana
+
+      # Provisioning Bind Mount:
+      # Automatically provisions the Prometheus datasource and the turnkey DGX dashboard on boot
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
     depends_on:
       - prometheus
 
+# ==============================================================================
+# Volume Definitions
+# ==============================================================================
 volumes:
+  # prometheus_data:
+  #   - Managed by Docker on the host (typically /var/lib/docker/volumes/.../_data).
+  #   - Stores the persistent Prometheus TSDB (Write-Ahead Log, chunks, and index).
   prometheus_data:
+
+  # grafana_data:
+  #   - Managed by Docker on the host.
+  #   - Stores Grafana's internal application state and custom created dashboards.
   grafana_data:
+
+  # textfile_metrics:
+  #   - Bridge Volume shared between [metrics-collector] and [node-exporter].
+  #   - [metrics-collector] writes /output/custom_metrics.prom into this volume.
+  #   - [node-exporter] reads /var/lib/node_exporter/textfile/custom_metrics.prom from it.
   textfile_metrics:
