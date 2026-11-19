@@ -1,6 +1,6 @@
 # DGX Custom Observability & Metrics Collection Stack
 
-An observability platform tailored for a home headless DGX / GPU server, combining Prometheus, Node Exporter, Grafana, and an extensible, containerized 1-minute cron metrics collector.
+An observability platform tailored for a home headless DGX / GPU server, combining Prometheus, Node Exporter, Grafana, and an extensible, containerized native HTTP Prometheus metrics exporter daemon.
 
 ---
 
@@ -16,17 +16,18 @@ An observability platform tailored for a home headless DGX / GPU server, combini
          v                                          v                                          v
 +-----------------------+              +-----------------------+              +-----------------------+
 |   metrics-collector   |              |     node-exporter     |              |      prometheus       |
-|  (Python + 1-min cron)|              |     (Host metrics)    |              |     (TSDB / Pull)     |
-|                       |              |                       |              |                       |
-| - CPU Collector       |              | Reads /proc, /sys     |              | Scrapes:              |
-| - RAM Collector       |              |                       |              | - prometheus:9090     |
-| - GPU Collector (NVML)|              | Textfile Collector:   |              | - node-exporter:9100  |
-|                       |              |  /output/*.prom <-----+----+         |                       |
-| Sinks:                |              +-----------------------+    |         +-----------+-----------+
-| - Stdout (Docker logs)|                                           |                     |
-| - Prometheus Textfile +-------------------------------------------+                     v
-| - JSON Snapshot       |                                                     +-----------------------+
-+-----------------------+                                                     |        grafana        |
+| (Native HTTP Exporter)|              |     (Host metrics)    |              |     (TSDB / Pull)     |
+| Port: 8000            |              | Port: 9100            |              |                       |
+|                       |              |                       |              | Scrapes:              |
+| - CPU Collector       |              | Reads /proc, /sys     |              | - prometheus:9090     |
+| - RAM Collector       |              | Textfile Collector:   |              | - node-exporter:9100  |
+| - GPU Collector (NVML)|              |  /textfile/*.prom <---+----+         | - metrics-collector:  |
+|                       |              +-----------------------+    |         |    8000/metrics       |
+| Endpoints:            |                                           |         +-----------+-----------+
+| - GET /metrics        +-------------------------------------------+                     |
+| - GET /healthz        |  (Batch/Spark custom .prom files)                               v
++-----------------------+                                                     +-----------------------+
+                                                                              |        grafana        |
                                                                               |    (Port 3000 UI)     |
                                                                               | Provisioned datasource|
                                                                               +-----------------------+
@@ -34,43 +35,45 @@ An observability platform tailored for a home headless DGX / GPU server, combini
 
 ---
 
-## 2. The Metrics Collector (1-Minute Cron)
+## 2. The Metrics Collector (HTTP Daemon Exporter)
 
-The purpose of **Metrics Collector** is to log basic system level metrics (CPU, Memory, GPU, and later something else) to prometheus directly anbd as a consequence make it visible in grafana.
+The purpose of **Metrics Collector** is to serve DGX GPU hardware metrics and custom accelerator signals to Prometheus directly over HTTP, making them seamlessly visible in Grafana. To eliminate metric duplication and adhere to Prometheus best practices ("one exporter per domain"), physical host CPU and memory metrics are collected natively by `node_exporter`.
 
-### How the Cron Job Works
-- The Docker container runs standard Linux `cron` in the foreground (`cron -f`).
-- The crontab (`/etc/cron.d/metrics_cron`) executes every minute:
-  ```cron
-  * * * * * root /usr/local/bin/run_collector.sh >> /var/log/metrics/collector.log 2>&1
-  ```
-- **Live Output**: `entrypoint.sh` streams `/var/log/metrics/collector.log` directly to container stdout in real time, so `docker compose logs -f metrics-collector` streams every collection run.
-- **Initial Pass**: `entrypoint.sh` runs an immediate collection pass on boot so you never have to wait 60 seconds to verify operation.
+### How the Daemon Works
+- The Docker container runs a lightweight, native multi-threaded HTTP server as PID 1 on port `8000`.
+- **Endpoints**:
+  - `GET /metrics`: Standard Prometheus exposition format with content negotiation (OpenMetrics/text 0.0.4), gzip compression, and `?name[]=` filtering.
+  - `GET /healthz`: Health check endpoint returning JSON status and active collector names.
+- **Graceful Driver Context**: NVML is initialized once during startup and device handles are cached, eliminating driver init/shutdown thrashing.
+- **Automatic Fallback & Warnings**: If no compatible CUDA/NVIDIA driver or GPU is available, it emits a warning log and raises `CollectorUnavailable` so the daemon continues running cleanly.
+- **Graceful Shutdown**: Responds to `SIGTERM` / `SIGINT` to cleanly close server sockets and release NVML resources.
 
 ### Metric Collectors Included
-1. **CPU Collector** (`src/collectors/cpu.py`):
-   - Overall CPU utilization (`system_cpu_utilization_percent{mode="all"}`)
-   - Per-core utilization (`system_cpu_core_utilization_percent{core="0"}`)
-   - 1m, 5m, 15m load averages (`system_load_average{window="1m"}`)
-   - Physical and logical core count (`system_cpu_count`)
-2. **Memory Collector** (`src/collectors/memory.py`):
-   - RAM utilization percentage (`system_memory_utilization_percent`)
-   - RAM total, used, free, and available bytes
-   - Swap utilization and capacity bytes
-3. **GPU Collector** (`src/collectors/gpu.py`):
+1. **GPU Collector** (`src/collectors/gpu.py`):
    - Multi-GPU support (DGX Station / DGX A100 / Home server)
-   - GPU compute utilization % (`system_gpu_utilization_percent`)
-   - GPU memory I/O utilization % (`system_gpu_memory_utilization_percent`)
-   - VRAM total, used, free bytes and capacity utilization %
-   - GPU temperature in Celsius (`system_gpu_temperature_celsius`)
-   - GPU power draw in Watts (`system_gpu_power_draw_watts`)
+   - GPU metadata (`dgx_gpu_info{gpu, uuid, name, driver_version}`)
+   - GPU compute core utilization ratio 0–1 (`dgx_gpu_utilization_ratio{gpu}`)
+   - GPU memory bandwidth utilization ratio 0–1 (`dgx_gpu_memory_bandwidth_utilization_ratio{gpu}`)
+   - VRAM total and used bytes (`dgx_gpu_memory_total_bytes{gpu}`, `dgx_gpu_memory_used_bytes{gpu}`)
+   - GPU temperature in Celsius (`dgx_gpu_temperature_celsius{gpu}`)
+   - GPU power draw in Watts (`dgx_gpu_power_usage_watts{gpu}`)
+   - GPU enforced power limit in Watts (`dgx_gpu_power_limit_watts{gpu}`)
+   - GPU total energy consumption counter in Joules (`dgx_gpu_energy_joules_total{gpu}`)
+   - GPU SM clock frequency in Hertz (`dgx_gpu_sm_clock_hertz{gpu}`)
+   - GPU memory clock frequency in Hertz (`dgx_gpu_memory_clock_hertz{gpu}`)
    - Dual-mode driver access: Fast NVML (`pynvml`) with fallback to `nvidia-smi` CLI
-   - **Graceful Fallback**: If no compatible CUDA driver, NVIDIA GPU, or `nvidia-smi` tools are found, it logs once at `INFO` and returns an empty list, allowing CPU and memory collectors to run completely uninterrupted.
+   - **Graceful Handling of N/A**: Omits samples for unsupported metrics (e.g. unified memory parts) rather than incorrectly falling back to zero.
 
-### Prometheus Writer (`src/prometheus_writer.py`)
-* **Exposition Format Grouping**: Strictly groups all sample lines under their `# HELP` and `# TYPE` declarations as required by Prometheus exposition specs.
-* **Atomic Safe Writes with 0644 Permissions**: Atomically writes `/output/custom_metrics.prom` with explicit `0o644` file permissions so unprivileged scrapers (`nobody` user in `prom/node-exporter`) can read the file without permission errors.
-* **Special Floats**: Formats IEEE 754 floats as `NaN`, `+Inf`, and `-Inf` to maintain full Prometheus parser compliance.
+2. **Self & Exporter Health Metrics**:
+   - `dgx_scrape_collector_success{collector="gpu"}`: Collector success status (1=OK, 0=FAIL/Unavailable)
+   - `dgx_scrape_collector_duration_seconds{collector="gpu"}`: Scrape execution duration in seconds
+   - `dgx_exporter_build_info{version="0.1.0", python_version="..."}`: Exporter build information
+   - Standard runtime metrics: `process_*` and `python_*` (GC, memory RSS, open FDs)
+
+### Prometheus Native Exporter Engine
+* **Direct Metric Exposition**: All collectors directly instantiate and yield standard `prometheus_client` metric families (`GaugeMetricFamily`, `CounterMetricFamily`).
+* **Zero Abstraction Overhead**: Eliminates intermediate custom dataclasses, adapter converters, and custom string regex parsers.
+* **Standard Exposition**: Subclasses library `MetricsHandler` with full support for OpenMetrics, Gzip compression, and query filtering.
 
 ---
 
@@ -78,41 +81,42 @@ The purpose of **Metrics Collector** is to log basic system level metrics (CPU, 
 
 The architecture maintains an extensible **Class Hierarchy for Collectors**:
 * All collectors inherit from `BaseCollector` (`src/core/collector.py`).
-* All metrics are emitted as `Metric` objects (`src/core/metric.py`).
-* Metrics are automatically converted and written directly to Prometheus exposition format by `src/prometheus_writer.py`.
+* All collectors directly yield standard `prometheus_client` `MetricFamily` objects (e.g. `GaugeMetricFamily`, `CounterMetricFamily`).
+* Metrics are automatically collected, aggregated, and serialized directly by `prometheus_client.generate_latest()`.
 
 ### Adding a New Collector (e.g., Disk or Spark)
 Create a new file in `metrics_collector/src/collectors/disk.py`:
 
 ```python
 import psutil
-from typing import List
+from typing import Iterable
+from prometheus_client.core import GaugeMetricFamily, Metric
 from ..core.collector import BaseCollector
-from ..core.metric import Metric
 from ..core.registry import register_collector
 
 @register_collector("disk")
 class DiskCollector(BaseCollector):
-    def collect(self) -> List[Metric]:
+    def describe(self) -> Iterable[Metric]:
+        yield GaugeMetricFamily("dgx_disk_free_bytes", "Free disk space in bytes.", labels=["mount"])
+        yield GaugeMetricFamily("dgx_disk_total_bytes", "Total filesystem capacity in bytes.", labels=["mount"])
+
+    def collect(self) -> Iterable[Metric]:
         usage = psutil.disk_usage("/")
-        return [
-            Metric(
-                name="system_disk_utilization_percent",
-                value=float(usage.percent),
-                description="Root filesystem disk utilization percentage",
-                metric_type="gauge",
-                unit="percent",
-                labels={"mount": "/"}
-            ),
-            Metric(
-                name="system_disk_free_bytes",
-                value=float(usage.free),
-                description="Free disk space in bytes",
-                metric_type="gauge",
-                unit="bytes",
-                labels={"mount": "/"}
-            ),
-        ]
+        disk_free = GaugeMetricFamily(
+            "dgx_disk_free_bytes",
+            "Free disk space in bytes.",
+            labels=["mount"],
+        )
+        disk_free.add_metric(["/"], float(usage.free))
+        yield disk_free
+
+        disk_total = GaugeMetricFamily(
+            "dgx_disk_total_bytes",
+            "Total filesystem capacity in bytes.",
+            labels=["mount"],
+        )
+        disk_total.add_metric(["/"], float(usage.total))
+        yield disk_total
 ```
 
 Import it in `metrics_collector/src/collectors/__init__.py`:
@@ -354,7 +358,7 @@ make build
 # Start the full observability stack (Prometheus, Node Exporter, Grafana, Collector)
 make up
 
-# Follow live 1-minute cron logs
+# Follow live logs from the metrics collector HTTP server container
 make logs
 
 # Stop the stack
@@ -365,14 +369,15 @@ make down
 
 ### CDI / GPU Automatic Fallback
 If Docker daemon reports `failed to discover GPU vendor from CDI: no known GPU vendor found` or if the NVIDIA container toolkit is missing:
-- `make run`, `make run-once`, and `make up` (powered by `run_docker.sh`) automatically detect this condition, print a prominent warning, and launch without `--gpus all` / GPU reservations.
+- `make run` and `make up` (powered by `run_docker.sh`) automatically detect this condition, print a prominent warning, and launch without `--gpus all` / GPU reservations.
 - The metrics collector continues gathering CPU and memory metrics without interruption.
 
 ### Accessing the Web Interfaces
 - **Grafana UI**: `http://<your-dgx-ip>:3000` (User: `admin` / Password: `admin`)
   - Prometheus datasource is pre-configured automatically!
 - **Prometheus TSDB**: `http://<your-dgx-ip>:9090`
-- **Node Exporter & Custom Metrics**: `http://<your-dgx-ip>:9100/metrics`
+- **Node Exporter**: `http://<your-dgx-ip>:9100/metrics`
+- **DGX Custom Metrics Exporter**: `http://<your-dgx-ip>:8000/metrics` (Health check: `http://<your-dgx-ip>:8000/healthz`)
 
 ### Running Unit Tests Locally
 ```bash
@@ -388,7 +393,7 @@ python3 -m unittest discover -s metrics_collector/tests
 You **never need to rebuild the Prometheus Docker image** to add, modify, or register metrics. The stack supports two dynamic registration models:
 
 #### 1. Zero-Friction Automatic Discovery (Batch & Textfile Metrics)
-* When writing metrics via the **Textfile Collector** (`.prom` files written by the DGX metrics collector, Spark scripts, or custom workloads), no reloads or restarts are necessary.
+* When writing metrics via the **Textfile Collector** (`.prom` files written by Spark scripts, ETL pipelines, or custom batch workloads), no reloads or restarts are necessary.
 * Node Exporter continuously scans the shared volume, and Prometheus immediately ingests any new or updated metrics on the very next 15-second scrape cycle.
 
 #### 2. Live Configuration Updates (Adding HTTP Scrape Targets)

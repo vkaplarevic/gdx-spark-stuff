@@ -1,14 +1,10 @@
-output_path: /output/custom_metrics.prom
+server:
+  host: "0.0.0.0"
+  port: 8000
 
 logging:
   level: INFO
 
 collectors:
-  cpu:
-    enabled: true
-    per_cpu: true
-    sample_interval_sec: 1.0
-  memory:
-    enabled: true
   gpu:
     enabled: true

@@ -1,9 +1,8 @@
 FROM python:3.12-slim-bookworm
 
-# Install cron and core tools
+# Install core tools (procps for host inspection, ca-certificates)
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
-        cron \
         procps \
         ca-certificates && \
     rm -rf /var/lib/apt/lists/*
@@ -18,16 +17,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY src/ /app/src/
 COPY config.yaml /app/config.yaml
 
-# Copy cron table and runner scripts
-COPY crontab /etc/cron.d/metrics_cron
-COPY run_collector.sh /usr/local/bin/run_collector.sh
-COPY entrypoint.sh /usr/local/bin/entrypoint.sh
+# Expose HTTP metrics port
+EXPOSE 8000
 
-# Configure permissions (Debian cron automatically executes scripts in /etc/cron.d/)
-RUN chmod 0644 /etc/cron.d/metrics_cron && \
-    chmod +x /usr/local/bin/run_collector.sh /usr/local/bin/entrypoint.sh && \
-    mkdir -p /output /var/log/metrics
-
-VOLUME ["/output"]
-
-ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+# Run HTTP metrics exporter daemon directly as PID 1
+ENTRYPOINT ["python3", "-m", "src.main"]

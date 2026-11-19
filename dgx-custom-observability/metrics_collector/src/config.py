@@ -1,21 +1,20 @@
+import copy
+import logging
 import os
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 import yaml
 
+logger = logging.getLogger("config")
+
 DEFAULT_CONFIG: Dict[str, Any] = {
-    "output_path": "/output/custom_metrics.prom",
+    "server": {
+        "host": "0.0.0.0",
+        "port": 8000,
+    },
     "logging": {
         "level": "INFO",
     },
     "collectors": {
-        "cpu": {
-            "enabled": True,
-            "per_cpu": True,
-            "sample_interval_sec": 1.0,
-        },
-        "memory": {
-            "enabled": True,
-        },
         "gpu": {
             "enabled": True,
         },
@@ -23,23 +22,37 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 }
 
 
-def load_config(path: str = None) -> Dict[str, Any]:
-    """Load configuration from YAML file or return default configuration."""
-    config_path = path or os.environ.get("METRICS_CONFIG_PATH", "config.yaml")
+def deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Recursively merge override dictionary into base without mutating inputs.
+    Preserves all nested default keys when partial overrides are specified.
+    """
+    result = copy.deepcopy(base)
+    for k, v in (override or {}).items():
+        if isinstance(v, dict) and k in result and isinstance(result[k], dict):
+            result[k] = deep_merge(result[k], v)
+        else:
+            result[k] = copy.deepcopy(v)
+    return result
 
-    if os.path.exists(config_path):
-        try:
-            with open(config_path, "r", encoding="utf-8") as f:
-                user_conf = yaml.safe_load(f) or {}
 
-            merged = DEFAULT_CONFIG.copy()
-            for k, v in user_conf.items():
-                if isinstance(v, dict) and k in merged and isinstance(merged[k], dict):
-                    merged[k] = {**merged[k], **v}
-                else:
-                    merged[k] = v
-            return merged
-        except Exception as e:
-            print(f"Warning: Failed to load config from {config_path} ({e}). Using defaults.")
+def load_config(path: Optional[str] = None) -> Dict[str, Any]:
+    """Load configuration from YAML file with recursive fallback to defaults."""
+    candidates = [
+        path,
+        os.environ.get("METRICS_CONFIG_PATH"),
+        "config.yaml",
+        os.path.join("metrics_collector", "config.yaml"),
+        os.path.join(os.path.dirname(__file__), "..", "config.yaml"),
+    ]
 
-    return DEFAULT_CONFIG
+    for candidate in filter(None, candidates):
+        if os.path.exists(candidate):
+            try:
+                with open(candidate, "r", encoding="utf-8") as f:
+                    user_conf = yaml.safe_load(f) or {}
+                return deep_merge(DEFAULT_CONFIG, user_conf)
+            except Exception as e:
+                logger.warning("Failed to load config from %s (%s). Using defaults.", candidate, e)
+
+    return copy.deepcopy(DEFAULT_CONFIG)

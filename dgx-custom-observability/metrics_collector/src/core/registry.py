@@ -18,7 +18,9 @@ def register_collector(name: str):
 def build_collectors(configs: Dict[str, Any]) -> List[BaseCollector]:
     """Instantiate enabled collectors from configuration."""
     instances = []
+    configs = configs or {}
     for name, conf in configs.items():
+        conf = conf or {}
         if not conf.get("enabled", True):
             continue
         if name in COLLECTOR_REGISTRY:

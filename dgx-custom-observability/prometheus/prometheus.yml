@@ -13,3 +13,10 @@ scrape_configs:
   - job_name: 'node-exporter'
     static_configs:
       - targets: ['node-exporter:9100']
+        labels: { host: 'dgx-spark' }
+
+  - job_name: 'metrics-collector'
+    scrape_timeout: 10s
+    static_configs:
+      - targets: ['metrics-collector:8000']
+        labels: { host: 'dgx-spark' }

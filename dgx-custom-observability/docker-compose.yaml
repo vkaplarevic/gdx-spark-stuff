@@ -2,12 +2,14 @@
 # DGX & Host Observability Stack (Prometheus, Node Exporter, Grafana, Collector)
 #
 # Data Flow & Volume Connections:
-#   1. [metrics-collector] (runs 1-min cron) collects CPU, Memory, and GPU stats.
-#      --> Writes atomically to '/output/custom_metrics.prom' inside shared volume 'textfile_metrics'.
-#   2. [node-exporter] mounts 'textfile_metrics' at '/var/lib/node_exporter/textfile:ro'.
-#      --> Merges custom .prom metrics with host OS metrics from /proc and /sys.
-#      --> Exposes all metrics over HTTP at port 9100 (/metrics).
-#   3. [prometheus] scrapes 'http://node-exporter:9100/metrics' every 15s.
+#   1. [metrics-collector] (HTTP daemon on :8000) collects GPU stats on-demand via NVML/nvidia-smi.
+#      --> Exposes real-time GPU metrics over HTTP at http://metrics-collector:8000/metrics.
+#   2. [node-exporter] inspects host kernel/hardware stats from /proc and /sys.
+#      --> Also reads any custom batch job .prom files in shared volume 'textfile_metrics'.
+#      --> Exposes host metrics over HTTP at port 9100 (/metrics).
+#   3. [prometheus] scrapes:
+#      --> 'http://node-exporter:9100/metrics' every 15s.
+#      --> 'http://metrics-collector:8000/metrics' every 15s.
 #      --> Persists time-series blocks into the 'prometheus_data' named volume.
 #   4. [grafana] connects to 'http://prometheus:9090' via pre-provisioned datasource.
 #      --> Renders turnkey DGX dashboards and persists UI state in 'grafana_data'.
@@ -57,7 +59,7 @@ services:
       - /:/rootfs:ro
 
       # Shared Named Volume (Reader Side):
-      # Connects to 'metrics-collector'. Node exporter scans this directory for any
+      # Dedicated to batch workloads (Spark jobs, ETL scripts). Node exporter scans this directory for any
       # '*.prom' files and exposes their metric families at http://node-exporter:9100/metrics.
       - textfile_metrics:/var/lib/node_exporter/textfile:ro
     command:
@@ -68,7 +70,7 @@ services:
       - '--collector.textfile.directory=/var/lib/node_exporter/textfile'
 
   # ----------------------------------------------------------------------------
-  # Metrics Collector: 1-Minute Scheduled Host & GPU Telemetry Exporter
+  # Metrics Collector: Native HTTP Prometheus Exporter Daemon
   # ----------------------------------------------------------------------------
   metrics-collector:
     image: ${IMAGE:-dgx-metrics-collector:latest}
@@ -77,21 +79,12 @@ services:
       dockerfile: Dockerfile
     container_name: metrics-collector
     restart: unless-stopped
-    # Uses host PID namespace so psutil sees true physical host CPU/memory without cgroup limits
     pid: host
+    ports:
+      - "8000:8000" # Exposes /metrics endpoint for Prometheus and /healthz
     volumes:
-      # Shared Named Volume (Writer Side):
-      # Mounted at '/output'. The 1-minute cron job writes 'custom_metrics.prom' here.
-      # Because this is the same volume mounted in node-exporter, files are instantly shared.
-      - textfile_metrics:/output
-
-      # Host System Bind Mounts (Read-Only):
-      # Allows psutil and system queries to inspect host hardware parameters
-      - /proc:/host/proc:ro
-      - /sys:/host/sys:ro
-
       # Configuration Bind Mount:
-      # Allows modifying collection intervals or enabling/disabling collectors without rebuilding
+      # Allows modifying server port, log levels, or enabling/disabling collectors without rebuilding
       - ./metrics_collector/config.yaml:/app/config.yaml:ro
     # NOTE: GPU device reservations (NVIDIA Container Toolkit / CDI) are defined
     # in 'docker-compose.gpu.yaml' so this base configuration runs safely on any host.
@@ -137,7 +130,7 @@ volumes:
   grafana_data:
 
   # textfile_metrics:
-  #   - Bridge Volume shared between [metrics-collector] and [node-exporter].
-  #   - [metrics-collector] writes /output/custom_metrics.prom into this volume.
-  #   - [node-exporter] reads /var/lib/node_exporter/textfile/custom_metrics.prom from it.
+  #   - Dedicated Textfile Volume for batch workflows (Spark jobs, ETL scripts).
+  #   - [node-exporter] reads /var/lib/node_exporter/textfile/*.prom to expose batch metrics.
+  #   - Note: [metrics-collector] now serves its metrics natively over HTTP on port 8000.
   textfile_metrics:

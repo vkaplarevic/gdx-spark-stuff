@@ -9,11 +9,13 @@ IMAGE      := $(IMAGE_NAME):$(IMAGE_TAG)
 DOCKERFILE := metrics_collector/Dockerfile
 CONTEXT    := metrics_collector
 
+PYTHON     ?= $(shell if [ -x .venv/bin/python3 ]; then echo .venv/bin/python3; else echo python3; fi)
+
 export IMAGE_NAME
 export IMAGE_TAG
 export IMAGE
 
-.PHONY: help build build-nc run run-once test up down restart logs status clean
+.PHONY: help build build-nc run test check-dashboards up down restart logs status clean
 
 help: ## Show this help message
 	@echo "Usage: make [target]"
@@ -32,12 +34,13 @@ build-nc: ## Build the Docker image without cache
 run: ## Run standalone metrics collector with GPU/CDI auto-fallback
 	./run_docker.sh run
 
-run-once: ## Execute a single one-off metrics collection pass with GPU/CDI auto-fallback
-	./run_docker.sh run-once
-
 test: ## Run local Python unit tests
 	@echo "==> Running unit tests"
-	python3 -m unittest discover -s metrics_collector/tests
+	$(PYTHON) -m unittest discover -s metrics_collector/tests
+
+check-dashboards: ## Validate Grafana dashboards JSON schema and metric conventions
+	@echo "==> Validating Grafana dashboards"
+	$(PYTHON) scripts/check_dashboards.py
 
 up: ## Start the full observability stack (with automatic GPU/CDI check & fallback)
 	./run_docker.sh compose-up
@@ -50,7 +53,7 @@ restart: ## Restart the entire stack
 	$(MAKE) down
 	$(MAKE) up
 
-logs: ## Follow live logs from the metrics collector cron container
+logs: ## Follow live logs from the metrics collector HTTP server container
 	docker compose logs -f metrics-collector
 
 status: ## Show status of running containers

@@ -40,19 +40,9 @@ probe_gpu_support() {
 }
 
 run_container() {
-    local mode="${1:-daemon}"
-    shift || true
-
     local it_flag="-it"
     if [ ! -t 0 ]; then
         it_flag=""
-    fi
-
-    local extra_args=()
-    if [ "$mode" = "once" ]; then
-        extra_args=(--entrypoint python3 "$IMAGE" -m src.main)
-    else
-        extra_args=("$IMAGE")
     fi
 
     echo "==> Probing Docker GPU / CDI capability..."
@@ -63,11 +53,12 @@ run_container() {
             --name "$CONTAINER_NAME" \
             --gpus all \
             --pid host \
+            -p 8000:8000 \
             -v /proc:/host/proc:ro \
             -v /sys:/host/sys:ro \
-            -v textfile_metrics:/output \
+            -v "$(pwd)/metrics_collector/config.yaml:/app/config.yaml:ro" \
             "$@" \
-            "${extra_args[@]}"
+            "$IMAGE"
     else
         if is_cdi_or_gpu_error "$probe_output"; then
             echo ""
@@ -81,11 +72,12 @@ run_container() {
             docker run --rm $it_flag \
                 --name "$CONTAINER_NAME" \
                 --pid host \
+                -p 8000:8000 \
                 -v /proc:/host/proc:ro \
                 -v /sys:/host/sys:ro \
-                -v textfile_metrics:/output \
+                -v "$(pwd)/metrics_collector/config.yaml:/app/config.yaml:ro" \
                 "$@" \
-                "${extra_args[@]}"
+                "$IMAGE"
         else
             echo "==> Container preflight failed with non-GPU error:" >&2
             echo "$probe_output" >&2
@@ -121,16 +113,13 @@ compose_up() {
 
 case "${1:-run}" in
     run)
-        run_container daemon
-        ;;
-    run-once)
-        run_container once
+        run_container
         ;;
     compose-up)
         compose_up
         ;;
     *)
-        echo "Usage: $0 {run|run-once|compose-up}"
+        echo "Usage: $0 {run|compose-up}"
         exit 1
         ;;
 esac

@@ -1,16 +1,20 @@
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List
+from typing import Any, Dict, Iterable
 import logging
-from .metric import Metric
+from prometheus_client.core import Metric
+from prometheus_client.registry import Collector
 
 
-class BaseCollector(ABC):
+class CollectorUnavailable(Exception):
+    """Raised by a collector when its backend is absent (e.g. no GPU or driver)."""
+    pass
+
+
+class BaseCollector(Collector, ABC):
     """
-    Abstract base class for all metric collectors.
-    To add a new metric source (e.g. Disk, Network, Spark jobs):
-      1. Inherit from BaseCollector
-      2. Implement collect()
-      3. Register in collectors/__init__.py or registry.
+    Abstract base class for all Prometheus metric collectors.
+    Implementations yield prometheus_client Metric objects
+    (e.g., GaugeMetricFamily, CounterMetricFamily, InfoMetricFamily).
     """
 
     def __init__(self, name: str, config: Dict[str, Any] = None):
@@ -20,6 +24,15 @@ class BaseCollector(ABC):
         self.logger = logging.getLogger(f"collector.{name}")
 
     @abstractmethod
-    def collect(self) -> List[Metric]:
-        """Collect metrics and return a list of Metric objects."""
+    def collect(self) -> Iterable[Metric]:
+        """Collect telemetry and yield Prometheus MetricFamily objects."""
         raise NotImplementedError
+
+    def describe(self) -> Iterable[Metric]:
+        """Optionally describe static metric families."""
+        return []
+
+    def close(self) -> None:
+        """Optional cleanup when stopping the collector daemon."""
+        pass
+

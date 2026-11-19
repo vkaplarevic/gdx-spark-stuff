@@ -3,324 +3,351 @@ import io
 import logging
 import shutil
 import subprocess
-from typing import Any, Dict, List
-from ..core.collector import BaseCollector
-from ..core.metric import Metric
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Type
+from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily, Metric
+from ..core.collector import BaseCollector, CollectorUnavailable
 from ..core.registry import register_collector
 
 logger = logging.getLogger("collector.gpu")
+
+# Spec table for GPU metric families: (key, metric_name, documentation, family_class)
+GPU_METRIC_SPECS: List[Tuple[str, str, str, Type[Metric]]] = [
+    ("utilization_ratio", "dgx_gpu_utilization_ratio", "GPU compute core utilization ratio (0-1).", GaugeMetricFamily),
+    ("memory_bandwidth_utilization_ratio", "dgx_gpu_memory_bandwidth_utilization_ratio", "GPU memory bandwidth utilization ratio (0-1).", GaugeMetricFamily),
+    ("memory_total_bytes", "dgx_gpu_memory_total_bytes", "Total GPU memory in bytes.", GaugeMetricFamily),
+    ("memory_used_bytes", "dgx_gpu_memory_used_bytes", "Used GPU memory in bytes.", GaugeMetricFamily),
+    ("temperature_celsius", "dgx_gpu_temperature_celsius", "GPU die temperature in Celsius.", GaugeMetricFamily),
+    ("power_usage_watts", "dgx_gpu_power_usage_watts", "GPU power draw in Watts.", GaugeMetricFamily),
+    ("power_limit_watts", "dgx_gpu_power_limit_watts", "GPU enforced power limit in Watts.", GaugeMetricFamily),
+    ("energy_joules_total", "dgx_gpu_energy_joules_total", "Total GPU energy consumption in Joules.", CounterMetricFamily),
+    ("sm_clock_hertz", "dgx_gpu_sm_clock_hertz", "GPU Streaming Multiprocessor (SM) clock frequency in Hertz.", GaugeMetricFamily),
+    ("memory_clock_hertz", "dgx_gpu_memory_clock_hertz", "GPU memory clock frequency in Hertz.", GaugeMetricFamily),
+]
+
+
+def _parse_float(v: Optional[str]) -> Optional[float]:
+    """Parse string float, returning None if unknown/unsupported (e.g. [N/A])."""
+    if v is None:
+        return None
+    val_str = v.strip()
+    if not val_str or val_str.startswith("["):
+        return None
+    try:
+        return float(val_str)
+    except (ValueError, TypeError):
+        return None
 
 
 @register_collector("gpu")
 class GPUCollector(BaseCollector):
     """
-    Collects NVIDIA GPU metrics (utilization, VRAM, temperature, power)
+    Collects NVIDIA GPU metrics (utilization, VRAM, temperature, power, energy, clocks)
     using NVML (pynvml) with fallback to nvidia-smi CLI.
-    If no compatible CUDA/NVIDIA driver or tools are found, it gracefully
-    skips GPU metrics without crashing or spamming errors, allowing CPU
-    and memory metrics to run uninterrupted.
+    Directly yields Prometheus Metric objects.
+    If no compatible CUDA/NVIDIA driver or tools are found, it raises
+    CollectorUnavailable and logs a warning once.
     """
 
     def __init__(self, name: str = "gpu", config: Dict[str, Any] = None):
         super().__init__(name, config)
         self._nvml_initialized = False
         self._has_logged_unavailable = False
+        self._cached_devices: List[Tuple[int, Any, Dict[str, str]]] = []
+        self._unsupported_nvml_signals: set = set()
+        self._cli_available = shutil.which("nvidia-smi") is not None
         self._init_nvml()
+        if not self._nvml_initialized and not self._cli_available:
+            self.logger.warning("No compatible CUDA or NVIDIA tools/drivers detected; GPU metrics will be unavailable.")
+            self._has_logged_unavailable = True
+
+    def describe(self) -> Iterable[Metric]:
+        yield GaugeMetricFamily(
+            "dgx_gpu_info",
+            "NVIDIA GPU device metadata and driver information.",
+            labels=["gpu", "uuid", "name", "driver_version"],
+        )
+        for key, metric_name, doc, fam_cls in GPU_METRIC_SPECS:
+            yield fam_cls(metric_name, doc, labels=["gpu"])
+
+    def close(self) -> None:
+        """Clean up NVML resources if initialized."""
+        self._cached_devices = []
+        self._unsupported_nvml_signals.clear()
+        if self._nvml_initialized:
+            try:
+                import pynvml
+                pynvml.nvmlShutdown()
+                self._nvml_initialized = False
+                self.logger.info("NVML shutdown successfully.")
+            except Exception as e:
+                self.logger.debug("Error during nvmlShutdown: %s", e)
+
+    def _log_unsupported_once(self, signal_name: str, idx: int, exc: Exception) -> None:
+        key = (idx, signal_name)
+        if key not in self._unsupported_nvml_signals:
+            self._unsupported_nvml_signals.add(key)
+            self.logger.debug("Failed getting %s for GPU %d (skipping): %s", signal_name, idx, exc)
 
     def _init_nvml(self) -> bool:
-        """Attempt to initialize pynvml library."""
+        """Attempt to initialize pynvml library and cache device handles."""
         try:
             import pynvml
             pynvml.nvmlInit()
             self._nvml_initialized = True
-            self.logger.info("NVML initialized successfully.")
+            self._cache_nvml_devices()
+            self.logger.info("NVML initialized successfully with %d GPU(s).", len(self._cached_devices))
             return True
         except Exception as e:
             self.logger.debug("pynvml initialization failed (%s); will attempt nvidia-smi CLI fallback.", e)
             self._nvml_initialized = False
             return False
 
-    def collect(self) -> List[Metric]:
-        """
-        Collect GPU metrics.
-        Returns a list of Metric objects, or an empty list if no compatible
-        GPU, CUDA driver, or nvidia-smi tools are available.
-        """
+    def _cache_nvml_devices(self) -> None:
+        """Cache GPU handles and device metadata to avoid repeated queries per scrape."""
+        self._cached_devices = []
         try:
-            # 1. Try NVML if initialized
-            if self._nvml_initialized:
+            import pynvml
+            driver_ver = "unknown"
+            try:
+                raw_driver = pynvml.nvmlSystemGetDriverVersion()
+                driver_ver = raw_driver.decode("utf-8") if isinstance(raw_driver, bytes) else str(raw_driver)
+            except Exception as e:
+                self.logger.debug("Failed getting driver version: %s", e)
+
+            count = pynvml.nvmlDeviceGetCount()
+            for i in range(count):
                 try:
-                    metrics = self._collect_via_nvml()
-                    if metrics:
-                        return metrics
+                    handle = pynvml.nvmlDeviceGetHandleByIndex(i)
+                    raw_name = pynvml.nvmlDeviceGetName(handle)
+                    gpu_name = raw_name.decode("utf-8") if isinstance(raw_name, bytes) else str(raw_name)
+
+                    uuid_str = "unknown"
+                    try:
+                        raw_uuid = pynvml.nvmlDeviceGetUUID(handle)
+                        uuid_str = raw_uuid.decode("utf-8") if isinstance(raw_uuid, bytes) else str(raw_uuid)
+                    except Exception as e:
+                        self.logger.debug("Failed getting UUID for GPU %d: %s", i, e)
+
+                    meta = {
+                        "gpu": str(i),
+                        "uuid": uuid_str,
+                        "name": gpu_name,
+                        "driver_version": driver_ver,
+                    }
+                    self._cached_devices.append((i, handle, meta))
                 except Exception as e:
-                    self.logger.debug("NVML collection attempt failed (%s); trying CLI fallback.", e)
-
-            # 2. Try nvidia-smi CLI
-            if shutil.which("nvidia-smi"):
-                try:
-                    metrics = self._collect_via_cli()
-                    if metrics:
-                        return metrics
-                except Exception as e:
-                    self.logger.debug("nvidia-smi CLI collection attempt failed: %s", e)
-
-            # 3. If no compatible tools or drivers respond, skip GPU metrics gracefully
-            if not self._has_logged_unavailable:
-                self.logger.info("No compatible CUDA or NVIDIA tools/drivers detected. Continuing with CPU and memory metrics only.")
-                self._has_logged_unavailable = True
-
-            return []
-
+                    self.logger.warning("Failed caching metadata for GPU index %d: %s", i, e)
         except Exception as e:
-            if not self._has_logged_unavailable:
-                self.logger.info("GPU metrics unavailable (%s). Continuing with CPU and memory metrics only.", e)
-                self._has_logged_unavailable = True
-            return []
+            self.logger.debug("Error while querying NVML devices for caching: %s", e)
 
-    def _collect_via_nvml(self) -> List[Metric]:
-        """Collect metrics directly using NVML Python bindings."""
+    def collect(self) -> Iterable[Metric]:
+        """
+        Collect GPU metrics and yield Prometheus Metric objects.
+        Raises CollectorUnavailable if no GPU, CUDA driver, or nvidia-smi is available.
+        Raises RuntimeError if an active GPU collection method encounters a runtime failure.
+        """
+        # 1. Try NVML if initialized
+        if self._nvml_initialized:
+            try:
+                fams = list(self._collect_via_nvml())
+                if fams:
+                    yield from fams
+                    return
+            except Exception as e:
+                self.logger.warning("NVML collection failed: %s; attempting CLI fallback.", e)
+                if not self._cli_available:
+                    raise RuntimeError(f"NVML collection failed: {e}") from e
+
+        # 2. Try nvidia-smi CLI if available
+        if self._cli_available:
+            try:
+                fams = list(self._collect_via_cli())
+                if fams:
+                    yield from fams
+                    return
+            except Exception as e:
+                self.logger.warning("nvidia-smi CLI fallback failed (%s); disabling subsequent CLI executions.", e)
+                self._cli_available = False
+                raise RuntimeError(f"nvidia-smi collection failed: {e}") from e
+
+        # 3. If no compatible tools or drivers respond, raise CollectorUnavailable
+        if not self._has_logged_unavailable:
+            self.logger.warning("No compatible CUDA or NVIDIA tools/drivers detected; GPU metrics will be unavailable.")
+            self._has_logged_unavailable = True
+
+        raise CollectorUnavailable("No compatible CUDA or NVIDIA tools/drivers detected")
+
+    def _emit_families(self, devices_data: List[Tuple[Dict[str, str], Dict[str, Optional[float]]]]) -> Iterable[Metric]:
+        """Build and yield dgx_gpu_info and all configured GPU metric families."""
+        if not devices_data:
+            return
+
+        # Device info metric
+        info_fam = GaugeMetricFamily(
+            "dgx_gpu_info",
+            "NVIDIA GPU device metadata and driver information.",
+            labels=["gpu", "uuid", "name", "driver_version"],
+        )
+        for meta, _ in devices_data:
+            info_fam.add_metric(
+                [meta.get("gpu", "0"), meta.get("uuid", "unknown"), meta.get("name", "unknown"), meta.get("driver_version", "unknown")],
+                1.0,
+            )
+        yield info_fam
+
+        # Metrics defined in the spec table
+        for key, metric_name, doc, fam_cls in GPU_METRIC_SPECS:
+            fam = fam_cls(metric_name, doc, labels=["gpu"])
+            has_metric = False
+            for meta, samples in devices_data:
+                val = samples.get(key)
+                if val is not None:
+                    fam.add_metric([meta.get("gpu", "0")], float(val))
+                    has_metric = True
+            if has_metric:
+                yield fam
+
+    def _collect_via_nvml(self) -> Iterable[Metric]:
+        """Collect metrics directly using cached NVML Python bindings."""
         import pynvml
 
-        metrics: List[Metric] = []
-        device_count = pynvml.nvmlDeviceGetCount()
-        if device_count == 0:
-            return []
+        if not self._cached_devices:
+            self._cache_nvml_devices()
 
-        metrics.append(
-            Metric(
-                name="system_gpu_count",
-                value=float(device_count),
-                description="Total number of NVIDIA GPUs detected",
-                metric_type="gauge",
-            )
-        )
+        if not self._cached_devices:
+            return
 
-        for i in range(device_count):
-            handle = pynvml.nvmlDeviceGetHandleByIndex(i)
-            raw_name = pynvml.nvmlDeviceGetName(handle)
-            gpu_name = raw_name.decode("utf-8") if isinstance(raw_name, bytes) else str(raw_name)
-            labels = {"gpu": str(i), "gpu_name": gpu_name}
+        devices_data: List[Tuple[Dict[str, str], Dict[str, Optional[float]]]] = []
 
-            # GPU Compute & Memory Utilization
+        for idx, handle, meta in self._cached_devices:
+            samples: Dict[str, Optional[float]] = {}
+
+            # Utilization
             try:
                 rates = pynvml.nvmlDeviceGetUtilizationRates(handle)
-                metrics.append(
-                    Metric(
-                        name="system_gpu_utilization_percent",
-                        value=float(rates.gpu),
-                        description="GPU compute core utilization percentage",
-                        metric_type="gauge",
-                        unit="percent",
-                        labels=labels,
-                    )
-                )
-                metrics.append(
-                    Metric(
-                        name="system_gpu_memory_utilization_percent",
-                        value=float(rates.memory),
-                        description="GPU memory I/O utilization percentage",
-                        metric_type="gauge",
-                        unit="percent",
-                        labels=labels,
-                    )
-                )
+                samples["utilization_ratio"] = float(rates.gpu) / 100.0
+                samples["memory_bandwidth_utilization_ratio"] = float(rates.memory) / 100.0
             except Exception as e:
-                self.logger.debug("Failed getting utilization for GPU %d: %s", i, e)
+                self._log_unsupported_once("utilization", idx, e)
 
-            # VRAM Usage
+            # Memory total/used
             try:
                 mem_info = pynvml.nvmlDeviceGetMemoryInfo(handle)
-                used_pct = (mem_info.used / mem_info.total * 100.0) if mem_info.total > 0 else 0.0
-
-                metrics.extend([
-                    Metric(
-                        name="system_gpu_vram_used_bytes",
-                        value=float(mem_info.used),
-                        description="VRAM memory used in bytes",
-                        metric_type="gauge",
-                        unit="bytes",
-                        labels=labels,
-                    ),
-                    Metric(
-                        name="system_gpu_vram_free_bytes",
-                        value=float(mem_info.free),
-                        description="VRAM memory free in bytes",
-                        metric_type="gauge",
-                        unit="bytes",
-                        labels=labels,
-                    ),
-                    Metric(
-                        name="system_gpu_vram_total_bytes",
-                        value=float(mem_info.total),
-                        description="Total VRAM memory in bytes",
-                        metric_type="gauge",
-                        unit="bytes",
-                        labels=labels,
-                    ),
-                    Metric(
-                        name="system_gpu_vram_utilization_percent",
-                        value=float(used_pct),
-                        description="VRAM memory capacity utilization percentage",
-                        metric_type="gauge",
-                        unit="percent",
-                        labels=labels,
-                    ),
-                ])
+                samples["memory_total_bytes"] = float(mem_info.total)
+                samples["memory_used_bytes"] = float(mem_info.used)
             except Exception as e:
-                self.logger.debug("Failed getting memory info for GPU %d: %s", i, e)
+                self._log_unsupported_once("memory info", idx, e)
 
             # Temperature
             try:
                 temp = pynvml.nvmlDeviceGetTemperature(handle, pynvml.NVML_TEMPERATURE_GPU)
-                metrics.append(
-                    Metric(
-                        name="system_gpu_temperature_celsius",
-                        value=float(temp),
-                        description="GPU die temperature in Celsius",
-                        metric_type="gauge",
-                        unit="celsius",
-                        labels=labels,
-                    )
-                )
+                samples["temperature_celsius"] = float(temp)
             except Exception as e:
-                self.logger.debug("Failed getting temperature for GPU %d: %s", i, e)
+                self._log_unsupported_once("temperature", idx, e)
 
-            # Power Draw
+            # Power usage
             try:
                 power_mw = pynvml.nvmlDeviceGetPowerUsage(handle)
-                metrics.append(
-                    Metric(
-                        name="system_gpu_power_draw_watts",
-                        value=float(power_mw) / 1000.0,
-                        description="GPU power consumption in Watts",
-                        metric_type="gauge",
-                        unit="watts",
-                        labels=labels,
-                    )
-                )
+                samples["power_usage_watts"] = float(power_mw) / 1000.0
             except Exception as e:
-                self.logger.debug("Failed getting power draw for GPU %d: %s", i, e)
+                self._log_unsupported_once("power draw", idx, e)
 
-        return metrics
+            # Power limit
+            try:
+                limit_mw = pynvml.nvmlDeviceGetEnforcedPowerLimit(handle)
+                samples["power_limit_watts"] = float(limit_mw) / 1000.0
+            except Exception as e:
+                self._log_unsupported_once("power limit", idx, e)
 
-    def _collect_via_cli(self) -> List[Metric]:
+            # Energy consumption (mJ -> J)
+            try:
+                energy_mj = pynvml.nvmlDeviceGetTotalEnergyConsumption(handle)
+                samples["energy_joules_total"] = float(energy_mj) / 1000.0
+            except Exception as e:
+                self._log_unsupported_once("total energy", idx, e)
+
+            # SM Clock
+            try:
+                sm_clock_mhz = pynvml.nvmlDeviceGetClockInfo(handle, pynvml.NVML_CLOCK_SM)
+                samples["sm_clock_hertz"] = float(sm_clock_mhz) * 1_000_000.0
+            except Exception as e:
+                self._log_unsupported_once("SM clock", idx, e)
+
+            # Memory Clock
+            try:
+                mem_clock_mhz = pynvml.nvmlDeviceGetClockInfo(handle, pynvml.NVML_CLOCK_MEM)
+                samples["memory_clock_hertz"] = float(mem_clock_mhz) * 1_000_000.0
+            except Exception as e:
+                self._log_unsupported_once("memory clock", idx, e)
+
+            devices_data.append((meta, samples))
+
+        yield from self._emit_families(devices_data)
+
+    def _collect_via_cli(self) -> Iterable[Metric]:
         """Fallback to nvidia-smi CLI execution."""
         cmd = [
             "nvidia-smi",
-            "--query-gpu=index,name,utilization.gpu,utilization.memory,memory.total,memory.used,memory.free,temperature.gpu,power.draw",
+            "--query-gpu=index,uuid,name,driver_version,utilization.gpu,utilization.memory,memory.total,memory.used,temperature.gpu,power.draw,power.limit,clocks.current.sm,clocks.current.memory",
             "--format=csv,noheader,nounits",
         ]
         res = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=5)
         if not res.stdout.strip():
-            return []
+            return
 
         reader = csv.reader(io.StringIO(res.stdout.strip()))
-        metrics: List[Metric] = []
-        count = 0
+        rows = [r for r in reader if r and len(r) >= 13]
+        if not rows:
+            return
 
-        for row in reader:
-            if not row or len(row) < 9:
-                continue
-            count += 1
-            idx_str, name, gpu_util, mem_util, mem_total, mem_used, mem_free, temp, power = [c.strip() for c in row]
-            labels = {"gpu": idx_str, "gpu_name": name}
+        devices_data: List[Tuple[Dict[str, str], Dict[str, Optional[float]]]] = []
 
-            def safe_float(v: str) -> float:
-                try:
-                    return float(v)
-                except (ValueError, TypeError):
-                    return 0.0
+        for row in rows:
+            (
+                idx_str,
+                uuid_str,
+                name_str,
+                driver_ver_str,
+                gpu_util,
+                mem_util,
+                mem_total,
+                mem_used,
+                temp,
+                power_draw,
+                power_limit,
+                sm_clock,
+                mem_clock,
+            ) = [c.strip() for c in row]
 
-            gpu_u = safe_float(gpu_util)
-            mem_u = safe_float(mem_util)
-            tot_mb = safe_float(mem_total)
-            used_mb = safe_float(mem_used)
-            free_mb = safe_float(mem_free)
-            t_c = safe_float(temp)
-            p_w = safe_float(power)
+            meta = {
+                "gpu": idx_str,
+                "uuid": uuid_str,
+                "name": name_str,
+                "driver_version": driver_ver_str,
+            }
 
-            tot_bytes = tot_mb * 1024 * 1024
-            used_bytes = used_mb * 1024 * 1024
-            free_bytes = free_mb * 1024 * 1024
-            vram_pct = (used_bytes / tot_bytes * 100.0) if tot_bytes > 0 else 0.0
+            gpu_u = _parse_float(gpu_util)
+            mem_u = _parse_float(mem_util)
+            tot_mb = _parse_float(mem_total)
+            used_mb = _parse_float(mem_used)
+            t_c = _parse_float(temp)
+            p_w = _parse_float(power_draw)
+            p_lim = _parse_float(power_limit)
+            sm_clk = _parse_float(sm_clock)
+            mem_clk = _parse_float(mem_clock)
 
-            metrics.extend([
-                Metric(
-                    name="system_gpu_utilization_percent",
-                    value=gpu_u,
-                    description="GPU compute core utilization percentage",
-                    metric_type="gauge",
-                    unit="percent",
-                    labels=labels,
-                ),
-                Metric(
-                    name="system_gpu_memory_utilization_percent",
-                    value=mem_u,
-                    description="GPU memory I/O utilization percentage",
-                    metric_type="gauge",
-                    unit="percent",
-                    labels=labels,
-                ),
-                Metric(
-                    name="system_gpu_vram_used_bytes",
-                    value=used_bytes,
-                    description="VRAM memory used in bytes",
-                    metric_type="gauge",
-                    unit="bytes",
-                    labels=labels,
-                ),
-                Metric(
-                    name="system_gpu_vram_free_bytes",
-                    value=free_bytes,
-                    description="VRAM memory free in bytes",
-                    metric_type="gauge",
-                    unit="bytes",
-                    labels=labels,
-                ),
-                Metric(
-                    name="system_gpu_vram_total_bytes",
-                    value=tot_bytes,
-                    description="Total VRAM memory in bytes",
-                    metric_type="gauge",
-                    unit="bytes",
-                    labels=labels,
-                ),
-                Metric(
-                    name="system_gpu_vram_utilization_percent",
-                    value=vram_pct,
-                    description="VRAM memory capacity utilization percentage",
-                    metric_type="gauge",
-                    unit="percent",
-                    labels=labels,
-                ),
-                Metric(
-                    name="system_gpu_temperature_celsius",
-                    value=t_c,
-                    description="GPU die temperature in Celsius",
-                    metric_type="gauge",
-                    unit="celsius",
-                    labels=labels,
-                ),
-                Metric(
-                    name="system_gpu_power_draw_watts",
-                    value=p_w,
-                    description="GPU power consumption in Watts",
-                    metric_type="gauge",
-                    unit="watts",
-                    labels=labels,
-                ),
-            ])
+            samples: Dict[str, Optional[float]] = {
+                "utilization_ratio": (gpu_u / 100.0) if gpu_u is not None else None,
+                "memory_bandwidth_utilization_ratio": (mem_u / 100.0) if mem_u is not None else None,
+                "memory_total_bytes": (tot_mb * 1024.0 * 1024.0) if tot_mb is not None else None,
+                "memory_used_bytes": (used_mb * 1024.0 * 1024.0) if used_mb is not None else None,
+                "temperature_celsius": t_c,
+                "power_usage_watts": p_w,
+                "power_limit_watts": p_lim,
+                "sm_clock_hertz": (sm_clk * 1_000_000.0) if sm_clk is not None else None,
+                "memory_clock_hertz": (mem_clk * 1_000_000.0) if mem_clk is not None else None,
+            }
 
-        if count > 0:
-            metrics.insert(
-                0,
-                Metric(
-                    name="system_gpu_count",
-                    value=float(count),
-                    description="Total number of NVIDIA GPUs detected",
-                    metric_type="gauge",
-                ),
-            )
+            devices_data.append((meta, samples))
 
-        return metrics
+        yield from self._emit_families(devices_data)

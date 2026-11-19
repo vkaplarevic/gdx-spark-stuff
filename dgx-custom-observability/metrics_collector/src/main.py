@@ -1,14 +1,25 @@
 import argparse
+import json
 import logging
+import os
+import signal
 import sys
+import threading
 import time
+import urllib.parse
+from http.server import ThreadingHTTPServer
+from typing import Any, Dict, Iterable, List, Optional
+from prometheus_client import CollectorRegistry, GCCollector, PlatformCollector, ProcessCollector
+from prometheus_client.core import GaugeMetricFamily, Metric
+from prometheus_client.exposition import MetricsHandler as PromMetricsHandler, choose_encoder
 from .config import load_config
-from .core.metric import MetricBatch
+from .core.collector import BaseCollector, CollectorUnavailable
 from .core.registry import COLLECTOR_REGISTRY, build_collectors
-from .prometheus_writer import write_prometheus_file
 
 # Import collectors so decorators register them
 from . import collectors  # noqa: F401
+
+logger = logging.getLogger("main")
 
 
 def setup_logging(level_name: str = "INFO") -> None:
@@ -20,53 +31,270 @@ def setup_logging(level_name: str = "INFO") -> None:
     )
 
 
-def run_collection(config_path: str = None, override_output: str = None) -> int:
-    config = load_config(config_path)
+class DGXMetricsCollector:
+    """
+    Root Prometheus collector orchestrating active telemetry collectors
+    (GPU and custom accelerators) and emitting exporter health/performance metrics.
+    """
+
+    def __init__(
+        self,
+        active_collectors: List[BaseCollector],
+        lock: threading.Lock,
+        version: str = "0.1.0",
+    ):
+        self.active_collectors = active_collectors
+        self.lock = lock
+        self.version = version
+
+    def describe(self) -> Iterable[Metric]:
+        yield GaugeMetricFamily(
+            "dgx_exporter_build_info",
+            "A metric with a constant '1' value labeled by exporter version and python version.",
+            labels=["version", "python_version"],
+        )
+        yield GaugeMetricFamily(
+            "dgx_scrape_collector_success",
+            "Whether a collector succeeded (1=success, 0=failure/unavailable).",
+            labels=["collector"],
+        )
+        yield GaugeMetricFamily(
+            "dgx_scrape_collector_duration_seconds",
+            "Duration of a collector scrape in seconds.",
+            labels=["collector"],
+        )
+        for collector in self.active_collectors:
+            if hasattr(collector, "describe"):
+                yield from collector.describe()
+
+    def collect(self) -> Iterable[Metric]:
+        # Exporter build info
+        build_info = GaugeMetricFamily(
+            "dgx_exporter_build_info",
+            "A metric with a constant '1' value labeled by exporter version and python version.",
+            labels=["version", "python_version"],
+        )
+        py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+        build_info.add_metric([self.version, py_ver], 1.0)
+        yield build_info
+
+        success = GaugeMetricFamily(
+            "dgx_scrape_collector_success",
+            "Whether a collector succeeded (1=success, 0=failure/unavailable).",
+            labels=["collector"],
+        )
+        duration = GaugeMetricFamily(
+            "dgx_scrape_collector_duration_seconds",
+            "Duration of a collector scrape in seconds.",
+            labels=["collector"],
+        )
+
+        with self.lock:
+            for collector in self.active_collectors:
+                start = time.perf_counter()
+                try:
+                    yield from list(collector.collect())
+                    ok = 1.0
+                except CollectorUnavailable as e:
+                    logger.debug("Collector '%s' unavailable: %s", collector.name, e)
+                    ok = 0.0
+                except Exception as e:
+                    logger.exception("Collector '%s' raised an unhandled exception: %s", collector.name, e)
+                    ok = 0.0
+
+                success.add_metric([collector.name], ok)
+                duration.add_metric([collector.name], time.perf_counter() - start)
+
+        yield success
+        yield duration
+
+
+class MetricsHandler(PromMetricsHandler):
+    """
+    HTTP request handler subclassing prometheus_client's MetricsHandler
+    to provide standard exposition features (content negotiation, gzip, ?name[]= filtering)
+    while adding /healthz and / endpoints.
+    """
+    active_collectors: List[BaseCollector] = []
+
+    @property
+    def current_registry(self) -> Optional[CollectorRegistry]:
+        return getattr(self.server, "registry", None) or getattr(self, "registry", None)
+
+    @property
+    def current_active_collectors(self) -> List[BaseCollector]:
+        return getattr(self.server, "active_collectors", None) or getattr(self, "active_collectors", [])
+
+    @classmethod
+    def factory(cls, registry: CollectorRegistry, active_collectors: Optional[List[BaseCollector]] = None) -> type:
+        return type(
+            cls.__name__,
+            (cls,),
+            {
+                "registry": registry,
+                "active_collectors": active_collectors or [],
+            },
+        )
+
+    def _clean_path(self) -> str:
+        parsed = urllib.parse.urlsplit(self.path).path
+        return parsed.rstrip("/") or "/"
+
+    def do_HEAD(self) -> None:
+        """Handle HEAD requests for health checks and probe verifications."""
+        path = self._clean_path()
+        if path == "/metrics":
+            _, content_type = choose_encoder(self.headers.get("Accept"))
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.end_headers()
+        elif path in ("/healthz", "/health"):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+        elif path == "/":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.end_headers()
+        else:
+            self.send_error(404)
+
+    def do_GET(self) -> None:
+        path = self._clean_path()
+        if path == "/metrics":
+            # Delegate to prometheus_client's handler for negotiation, gzip, name[] filtering
+            return super().do_GET()
+        if path in ("/healthz", "/health"):
+            return self._handle_health()
+        if path == "/":
+            return self._handle_root()
+        self.send_error(404)
+
+    def _handle_health(self) -> None:
+        collectors_list = self.current_active_collectors
+        collector_names = [c.name for c in collectors_list]
+        health_data = {
+            "status": "healthy",
+            "collectors": collector_names,
+            "active_collectors": collector_names,
+            "timestamp": time.time(),
+        }
+        payload = json.dumps(health_data).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def _handle_root(self) -> None:
+        doc = (
+            "DGX Extensible System & GPU Prometheus Metrics Exporter\n\n"
+            "Endpoints:\n"
+            "  GET  /metrics  - Prometheus exposition format metrics\n"
+            "  HEAD /metrics  - Probe headers\n"
+            "  GET  /healthz  - Health check endpoint\n"
+        ).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(doc)))
+        self.end_headers()
+        self.wfile.write(doc)
+
+    def log_message(self, format: str, *args: Any) -> None:
+        logger.debug("%s - - [%s] %s", self.client_address[0], self.log_date_time_string(), format % args)
+
+
+def make_handler(registry: CollectorRegistry, active_collectors: List[BaseCollector]) -> type:
+    return MetricsHandler.factory(registry, active_collectors)
+
+
+def run_server(
+    host: str = "0.0.0.0",
+    port: int = 8000,
+    config: Optional[Dict[str, Any]] = None,
+    config_path: Optional[str] = None,
+    active_collectors: Optional[List[BaseCollector]] = None,
+) -> int:
+    """Run Prometheus metrics exporter daemon over HTTP."""
+    if config is None:
+        config = load_config(config_path)
 
     log_level = config.get("logging", {}).get("level", "INFO")
     setup_logging(log_level)
-    logger = logging.getLogger("main")
 
-    output_path = override_output or config.get("output_path", "/output/custom_metrics.prom")
+    if active_collectors is None:
+        active_collectors = build_collectors(config.get("collectors", {}))
 
-    active_collectors = build_collectors(config.get("collectors", {}))
     if not active_collectors:
         logger.warning("No metric collectors are active.")
-        return 1
 
-    batch = MetricBatch(timestamp=time.time())
-    batch.metadata = {
-        "active_collectors": [c.name for c in active_collectors],
-    }
+    collection_lock = threading.Lock()
+    registry = CollectorRegistry(auto_describe=False)
 
-    # Execute all active collectors
-    for collector in active_collectors:
+    # Register standard runtime collectors (process, platform, python GC)
+    ProcessCollector(registry=registry)
+    PlatformCollector(registry=registry)
+    GCCollector(registry=registry)
+
+    # Register DGX orchestrator collector
+    registry.register(DGXMetricsCollector(active_collectors, collection_lock))
+
+    handler_cls = make_handler(registry, active_collectors)
+    MetricsHandler.registry = registry
+    MetricsHandler.active_collectors = active_collectors
+
+    server_address = (host, port)
+    server = ThreadingHTTPServer(server_address, handler_cls)
+    server.daemon_threads = True
+    server.registry = registry
+    server.active_collectors = active_collectors
+
+    logger.info("Serving DGX Prometheus metrics at http://%s:%d/metrics", host, port)
+    logger.info("Health check endpoint available at http://%s:%d/healthz", host, port)
+    logger.info("Active collectors: [%s]", ", ".join(c.name for c in active_collectors))
+
+    shutdown_started = threading.Event()
+
+    def shutdown_signal_handler(signum, frame):
+        if shutdown_started.is_set():
+            return
+        shutdown_started.set()
+        sig_name = signal.Signals(signum).name if hasattr(signal, "Signals") else str(signum)
+        logger.info("Received signal %s (%d), initiating graceful shutdown...", sig_name, signum)
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    if threading.current_thread() is threading.main_thread():
         try:
-            metrics = collector.collect()
-            batch.extend(metrics)
-        except Exception as e:
-            logger.error("Collector '%s' raised an unhandled exception: %s", collector.name, e, exc_info=True)
+            signal.signal(signal.SIGTERM, shutdown_signal_handler)
+            signal.signal(signal.SIGINT, shutdown_signal_handler)
+        except (ValueError, AttributeError):
+            pass
 
-    # Write directly to Prometheus exposition file
     try:
-        write_prometheus_file(batch.metrics, output_path=output_path)
-        logger.info(
-            "Collection cycle completed: %d metrics collected from [%s] -> %s",
-            len(batch.metrics),
-            ", ".join(c.name for c in active_collectors),
-            output_path,
-        )
+        server.serve_forever()
+    except KeyboardInterrupt:
+        logger.info("KeyboardInterrupt received, stopping server...")
     except Exception as e:
-        logger.error("Failed writing Prometheus metrics: %s", e, exc_info=True)
-        return 1
+        logger.error("HTTP server encountered an error: %s", e, exc_info=True)
+    finally:
+        server.server_close()
+        logger.info("Closing active collectors...")
+        with collection_lock:
+            for collector in active_collectors:
+                try:
+                    collector.close()
+                except Exception as e:
+                    logger.debug("Error closing collector %s: %s", collector.name, e)
+        logger.info("DGX Metrics Collector shut down successfully.")
 
     return 0
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="DGX Extensible System & GPU Prometheus Metrics Collector")
+    parser.add_argument("--host", "-H", type=str, default=None, help="Host address to bind HTTP server to")
+    parser.add_argument("--port", "-p", type=int, default=None, help="Port to bind HTTP server to")
     parser.add_argument("--config", "-c", type=str, default=None, help="Path to YAML configuration file")
-    parser.add_argument("--output", "-o", type=str, default=None, help="Override Prometheus .prom output file path")
     parser.add_argument("--list", action="store_true", help="List available collectors and exit")
 
     args = parser.parse_args()
@@ -78,7 +306,24 @@ def main() -> None:
             print(f"  - {name}: {doc}")
         sys.exit(0)
 
-    exit_code = run_collection(config_path=args.config, override_output=args.output)
+    # HTTP daemon server mode: load config once
+    config = load_config(args.config)
+    server_cfg = config.get("server", {})
+
+    host = (
+        args.host
+        or os.environ.get("METRICS_SERVER_HOST")
+        or server_cfg.get("host", "0.0.0.0")
+    )
+
+    port_env = os.environ.get("METRICS_SERVER_PORT")
+    port = (
+        args.port
+        or (int(port_env) if port_env and port_env.isdigit() else None)
+        or server_cfg.get("port", 8000)
+    )
+
+    exit_code = run_server(host=host, port=int(port), config=config)
     sys.exit(exit_code)
 
 

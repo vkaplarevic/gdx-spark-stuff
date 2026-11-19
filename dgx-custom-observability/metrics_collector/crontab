@@ -1,3 +1,0 @@
-# Run metrics collection every minute and append to collector log
-* * * * * root /usr/local/bin/run_collector.sh >> /var/log/metrics/collector.log 2>&1
-# Empty line required below
