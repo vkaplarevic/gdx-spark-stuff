@@ -127,6 +127,34 @@ class TestHTTPHandler(IsolatedGlobalsMixin, unittest.TestCase):
             self.assertEqual(len(errors), 0, f"Concurrent scrape errors: {errors}")
             self.assertEqual(statuses, [200] * 5)
 
+    def test_empty_server_collectors_does_not_fallback_to_stale_class_attr(self):
+        """
+        Verify an empty server.active_collectors list does not fall back to stale class attributes (D8 / HTTP-14).
+        """
+        from unittest.mock import Mock
+        from metrics_collector.src.main import MetricsHandler
+
+        stale_coll = StaticCollector("stale", [])
+        active_coll = StaticCollector("active", [])
+
+        # Simulate stale class attribute pollution
+        MetricsHandler.active_collectors = [stale_coll]
+
+        handler = MetricsHandler.__new__(MetricsHandler)
+        handler.server = Mock()
+
+        # 1. Server has explicit collectors -> returns server collectors
+        handler.server.active_collectors = [active_coll]
+        self.assertEqual(handler.current_active_collectors, [active_coll])
+
+        # 2. Server has empty list -> returns [] (does NOT fall back to [stale_coll])
+        handler.server.active_collectors = []
+        self.assertEqual(handler.current_active_collectors, [])
+
+        # 3. Server attribute is None -> falls back to class attribute
+        handler.server.active_collectors = None
+        self.assertEqual(handler.current_active_collectors, [stale_coll])
+
 
 if __name__ == "__main__":
     unittest.main()

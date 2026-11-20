@@ -109,6 +109,34 @@ class TestDGXMetricsCollector(unittest.TestCase):
                 self.assertIn("dgx_gpu_utilization_ratio", metric_names)
                 self.assertIn("dgx_scrape_collector_success", metric_names)
 
+    def test_lock_held_during_child_collect_and_released_before_return(self):
+        """
+        Verify lock is held strictly during child collection and released before returning (D7 / DGX-08, DGX-09).
+        """
+        lock_held_during_child = []
+        lock = threading.Lock()
+
+        class LockSpyCollector(BaseCollector):
+            def collect(self):
+                lock_held_during_child.append(lock.locked())
+                yield GaugeMetricFamily("dgx_spy_metric", "Spy metric", value=1.0)
+
+        spy = LockSpyCollector("spy")
+        dgx = DGXMetricsCollector([spy], lock)
+
+        self.assertFalse(lock.locked())
+        result = dgx.collect()
+
+        # Child collector ran while lock was held
+        self.assertEqual(lock_held_during_child, [True])
+        # After collect() returned, lock is already released
+        self.assertFalse(lock.locked())
+
+        # Consumer iterating or abandoning iterator does NOT hold lock
+        it = iter(result)
+        _ = next(it)
+        self.assertFalse(lock.locked())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -130,6 +130,65 @@ class TestConfig(unittest.TestCase):
             loaded = load_config(empty_path)
             self.assertEqual(loaded, DEFAULT_CONFIG)
 
+    def test_load_config_invalid_yaml_returns_defaults_without_fallthrough(self):
+        """
+        Verify invalid YAML at candidate path stops fallthrough and immediately returns defaults (D5 / CFG-11).
+        """
+        with tempfile.TemporaryDirectory() as tmpdir:
+            broken_path = os.path.join(tmpdir, "broken.yaml")
+            with open(broken_path, "w", encoding="utf-8") as f:
+                f.write(":\n  - [unclosed syntax")
+
+            cwd_path = os.path.join(tmpdir, "config.yaml")
+            with open(cwd_path, "w", encoding="utf-8") as f:
+                yaml.dump({"server": {"port": 7777}}, f)
+
+            orig_cwd = os.getcwd()
+            try:
+                os.chdir(tmpdir)
+                with self.assertLogs("config", level="WARNING") as cm:
+                    loaded = load_config(broken_path)
+
+                # Must return default 8000, NOT fall through to cwd config.yaml (7777)
+                self.assertEqual(loaded["server"]["port"], DEFAULT_CONFIG["server"]["port"])
+                self.assertTrue(any(f"Failed to load config from {broken_path}" in m for m in cm.output))
+            finally:
+                os.chdir(orig_cwd)
+
+    def test_load_config_non_mapping_yaml_returns_defaults(self):
+        """
+        Verify top-level YAML list or scalar is rejected and returns defaults (D5 / CFG-12).
+        """
+        with tempfile.TemporaryDirectory() as tmpdir:
+            list_path = os.path.join(tmpdir, "list.yaml")
+            with open(list_path, "w", encoding="utf-8") as f:
+                f.write("- item1\n- item2\n")
+
+            with self.assertLogs("config", level="WARNING") as cm:
+                loaded = load_config(list_path)
+
+            self.assertEqual(loaded, DEFAULT_CONFIG)
+            self.assertTrue(any("must contain a YAML mapping" in m for m in cm.output))
+
+    def test_load_config_missing_explicit_path_returns_defaults_without_fallthrough(self):
+        """
+        Verify missing explicit path logs warning and returns defaults without loading cwd config.yaml (D5).
+        """
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cwd_cfg = os.path.join(tmpdir, "config.yaml")
+            with open(cwd_cfg, "w", encoding="utf-8") as f:
+                yaml.dump({"server": {"port": 7777}}, f)
+
+            orig_cwd = os.getcwd()
+            try:
+                os.chdir(tmpdir)
+                with self.assertLogs("config", level="WARNING") as cm:
+                    loaded = load_config("/path/to/missing/explicit.yaml")
+                self.assertEqual(loaded["server"]["port"], DEFAULT_CONFIG["server"]["port"])
+                self.assertTrue(any("Specified config file '/path/to/missing/explicit.yaml' does not exist" in m for m in cm.output))
+            finally:
+                os.chdir(orig_cwd)
+
 
 if __name__ == "__main__":
     unittest.main()

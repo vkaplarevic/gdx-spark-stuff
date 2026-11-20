@@ -1,6 +1,7 @@
 import csv
 import io
 import logging
+import math
 import shutil
 import subprocess
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Type
@@ -26,14 +27,17 @@ GPU_METRIC_SPECS: List[Tuple[str, str, str, Type[Metric]]] = [
 
 
 def _parse_float(v: Optional[str]) -> Optional[float]:
-    """Parse string float, returning None if unknown/unsupported (e.g. [N/A])."""
+    """Parse string float, returning None if unknown/unsupported (e.g. [N/A], nan, inf)."""
     if v is None:
         return None
     val_str = v.strip()
     if not val_str or val_str.startswith("["):
         return None
     try:
-        return float(val_str)
+        val = float(val_str)
+        if math.isnan(val) or math.isinf(val):
+            return None
+        return val
     except (ValueError, TypeError):
         return None
 
@@ -165,9 +169,12 @@ class GPUCollector(BaseCollector):
                 if fams:
                     yield from fams
                     return
-            except Exception as e:
-                self.logger.warning("nvidia-smi CLI fallback failed (%s); disabling subsequent CLI executions.", e)
+            except FileNotFoundError as e:
+                self.logger.warning("nvidia-smi binary not found (%s); disabling CLI.", e)
                 self._cli_available = False
+                raise CollectorUnavailable(f"nvidia-smi binary not found: {e}") from e
+            except Exception as e:
+                self.logger.warning("nvidia-smi CLI fallback failed (%s); will retry on next scrape.", e)
                 raise RuntimeError(f"nvidia-smi collection failed: {e}") from e
 
         # 3. If no compatible tools or drivers respond, raise CollectorUnavailable
@@ -303,21 +310,43 @@ class GPUCollector(BaseCollector):
         devices_data: List[Tuple[Dict[str, str], Dict[str, Optional[float]]]] = []
 
         for row in rows:
-            (
-                idx_str,
-                uuid_str,
-                name_str,
-                driver_ver_str,
-                gpu_util,
-                mem_util,
-                mem_total,
-                mem_used,
-                temp,
-                power_draw,
-                power_limit,
-                sm_clock,
-                mem_clock,
-            ) = [c.strip() for c in row]
+            cols = [c.strip() for c in row]
+            # Handle extra columns generically:
+            # 1. If cols has > 13 columns and the last column is a valid clock/placeholder,
+            #    the extra tokens are commas within the unquoted GPU product name.
+            # 2. Otherwise, extra columns are trailing fields, so take the first 13 columns.
+            if len(cols) > 13 and (_parse_float(cols[-1]) is not None or cols[-1].startswith("[")):
+                idx_str = cols[0]
+                uuid_str = cols[1]
+                name_str = ", ".join(cols[2:-10])
+                (
+                    driver_ver_str,
+                    gpu_util,
+                    mem_util,
+                    mem_total,
+                    mem_used,
+                    temp,
+                    power_draw,
+                    power_limit,
+                    sm_clock,
+                    mem_clock,
+                ) = cols[-10:]
+            else:
+                (
+                    idx_str,
+                    uuid_str,
+                    name_str,
+                    driver_ver_str,
+                    gpu_util,
+                    mem_util,
+                    mem_total,
+                    mem_used,
+                    temp,
+                    power_draw,
+                    power_limit,
+                    sm_clock,
+                    mem_clock,
+                ) = cols[:13]
 
             meta = {
                 "gpu": idx_str,

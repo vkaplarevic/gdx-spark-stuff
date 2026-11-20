@@ -121,6 +121,109 @@ class TestGPUCLI(unittest.TestCase):
         self.assertIsNone(reg.get_sample_value("dgx_gpu_power_limit_watts", {"gpu": "0"}))
         self.assertIsNone(reg.get_sample_value("dgx_gpu_memory_clock_hertz", {"gpu": "0"}))
 
+    def test_parse_float_rejects_nan_and_inf(self):
+        """
+        Verify _parse_float returns None for nan, inf, -inf and invalid strings (D3 / GPU-P-01).
+        """
+        from metrics_collector.src.collectors.gpu import _parse_float
+
+        # Special IEEE values must return None
+        self.assertIsNone(_parse_float("nan"))
+        self.assertIsNone(_parse_float("NaN"))
+        self.assertIsNone(_parse_float("inf"))
+        self.assertIsNone(_parse_float("-inf"))
+        self.assertIsNone(_parse_float("+inf"))
+        self.assertIsNone(_parse_float("Infinity"))
+
+        # Missing / placeholder values
+        self.assertIsNone(_parse_float(None))
+        self.assertIsNone(_parse_float(""))
+        self.assertIsNone(_parse_float("   "))
+        self.assertIsNone(_parse_float("[N/A]"))
+        self.assertIsNone(_parse_float("[Not Supported]"))
+        self.assertIsNone(_parse_float("invalid_str"))
+
+        # Valid numeric values
+        self.assertEqual(_parse_float("0"), 0.0)
+        self.assertEqual(_parse_float("0.0"), 0.0)
+        self.assertEqual(_parse_float("1.5"), 1.5)
+        self.assertEqual(_parse_float(" 42.5 "), 42.5)
+        self.assertEqual(_parse_float("-10"), -10.0)
+        self.assertEqual(_parse_float("1e3"), 1000.0)
+
+    def test_extra_columns_handled_generically(self):
+        """
+        Verify rows with >= 14 columns parse generically without crashing (D1 / GPU-C-09).
+        """
+        row_14 = (
+            "0",
+            "GPU-1",
+            "NVIDIA A100",
+            "535.129",
+            "80",     # util.gpu
+            "60",     # util.mem
+            "40960",  # mem.total
+            "20480",  # mem.used
+            "60",     # temp
+            "300.0",  # power
+            "400.0",  # limit
+            "1410",   # sm
+            "1215",   # mem clock
+            "EXTRA_FUTURE_COLUMN",
+        )
+        mock_res = smi_result(row_14)
+
+        with make_gpu_collector(nvml=None, smi_path="/usr/bin/nvidia-smi") as collector:
+            with patch("subprocess.run", return_value=mock_res):
+                fams = list(collector._collect_via_cli())
+
+        reg = fams_to_registry(fams)
+        self.assertEqual(reg.get_sample_value("dgx_gpu_utilization_ratio", {"gpu": "0"}), 0.80)
+        self.assertEqual(reg.get_sample_value("dgx_gpu_temperature_celsius", {"gpu": "0"}), 60.0)
+
+    def test_gpu_name_with_comma_handled_generically(self):
+        """
+        Verify GPU product names containing commas are handled generically without shifting columns (D1).
+        """
+        # nvidia-smi emits unquoted CSV; name with comma yields 14 tokens
+        row_comma = (
+            "0",
+            "GPU-2",
+            "NVIDIA RTX 4000 Ada Generation",
+            "20GB",   # Part of name
+            "535.129",
+            "50",
+            "40",
+            "20480",
+            "10240",
+            "50",
+            "70.0",
+            "70.0",
+            "1500",
+            "7000",
+        )
+        mock_res = smi_result(row_comma)
+
+        with make_gpu_collector(nvml=None, smi_path="/usr/bin/nvidia-smi") as collector:
+            with patch("subprocess.run", return_value=mock_res):
+                fams = list(collector._collect_via_cli())
+
+        reg = fams_to_registry(fams)
+        self.assertEqual(
+            reg.get_sample_value(
+                "dgx_gpu_info",
+                {
+                    "gpu": "0",
+                    "uuid": "GPU-2",
+                    "name": "NVIDIA RTX 4000 Ada Generation, 20GB",
+                    "driver_version": "535.129",
+                },
+            ),
+            1.0,
+        )
+        self.assertEqual(reg.get_sample_value("dgx_gpu_utilization_ratio", {"gpu": "0"}), 0.50)
+        self.assertEqual(reg.get_sample_value("dgx_gpu_temperature_celsius", {"gpu": "0"}), 50.0)
+
 
 if __name__ == "__main__":
     unittest.main()

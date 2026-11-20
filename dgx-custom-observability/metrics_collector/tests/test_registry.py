@@ -108,6 +108,70 @@ class TestRegistry(IsolatedGlobalsMixin, unittest.TestCase):
         self.assertEqual(instances[0].config.get("custom_opt"), 42)
         self.assertEqual(instances[1].config.get("custom_opt"), 99)
 
+    def test_build_boolean_config_handled(self):
+        """Verify collectors: {name: true/false} boolean configs are handled cleanly (D4 / REG-08)."""
+        @register_collector("stub_bool")
+        class StubBool(BaseCollector):
+            def collect(self):
+                return []
+
+        # True -> enabled
+        instances_true = build_collectors({"stub_bool": True})
+        self.assertEqual(len(instances_true), 1)
+        self.assertTrue(instances_true[0].enabled)
+
+        # False -> skipped
+        instances_false = build_collectors({"stub_bool": False})
+        self.assertEqual(len(instances_false), 0)
+
+    def test_build_invalid_non_dict_config_skips_with_warning(self):
+        """Verify non-dict, non-bool config values log warning and skip without crashing (D4)."""
+        @register_collector("stub_non_dict")
+        class StubNonDict(BaseCollector):
+            def collect(self):
+                return []
+
+        with self.assertLogs("registry", level="WARNING") as cm:
+            instances = build_collectors({"stub_non_dict": "invalid_scalar"})
+        self.assertEqual(instances, [])
+        self.assertTrue(any("Invalid configuration for collector 'stub_non_dict'" in m for m in cm.output))
+
+    def test_build_constructor_exception_isolated(self):
+        """Verify an exception in one collector's __init__ does not prevent other collectors from building (D4 / REG-09)."""
+        @register_collector("faulty_coll")
+        class FaultyColl(BaseCollector):
+            def __init__(self, name="faulty_coll", config=None):
+                super().__init__(name, config)
+                raise RuntimeError("Hardware initialization crashed")
+
+            def collect(self):
+                return []
+
+        @register_collector("healthy_coll")
+        class HealthyColl(BaseCollector):
+            def collect(self):
+                return []
+
+        with self.assertLogs("registry", level="ERROR") as cm:
+            instances = build_collectors({"faulty_coll": {}, "healthy_coll": {}})
+
+        # Healthy collector was built successfully
+        self.assertEqual(len(instances), 1)
+        self.assertEqual(instances[0].name, "healthy_coll")
+        # Faulty collector logged error with traceback
+        self.assertTrue(any("Failed to instantiate collector 'faulty_coll'" in m for m in cm.output))
+
+    def test_build_non_mapping_collectors_section_returns_empty(self):
+        """Verify non-mapping configs (e.g. collectors: ['gpu']) logs warning and returns [] without crashing (D4)."""
+        with self.assertLogs("registry", level="WARNING") as cm:
+            instances = build_collectors(["gpu"])
+        self.assertEqual(instances, [])
+        self.assertTrue(any("Invalid 'collectors' configuration section" in m for m in cm.output))
+
+        with self.assertLogs("registry", level="WARNING"):
+            instances_str = build_collectors("gpu")
+        self.assertEqual(instances_str, [])
+
 
 if __name__ == "__main__":
     unittest.main()

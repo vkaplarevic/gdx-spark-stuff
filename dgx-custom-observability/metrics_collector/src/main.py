@@ -68,6 +68,8 @@ class DGXMetricsCollector:
                 yield from collector.describe()
 
     def collect(self) -> Iterable[Metric]:
+        families: List[Metric] = []
+
         # Exporter build info
         build_info = GaugeMetricFamily(
             "dgx_exporter_build_info",
@@ -76,7 +78,7 @@ class DGXMetricsCollector:
         )
         py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
         build_info.add_metric([self.version, py_ver], 1.0)
-        yield build_info
+        families.append(build_info)
 
         success = GaugeMetricFamily(
             "dgx_scrape_collector_success",
@@ -93,7 +95,7 @@ class DGXMetricsCollector:
             for collector in self.active_collectors:
                 start = time.perf_counter()
                 try:
-                    yield from list(collector.collect())
+                    families.extend(list(collector.collect()))
                     ok = 1.0
                 except CollectorUnavailable as e:
                     logger.debug("Collector '%s' unavailable: %s", collector.name, e)
@@ -105,8 +107,10 @@ class DGXMetricsCollector:
                 success.add_metric([collector.name], ok)
                 duration.add_metric([collector.name], time.perf_counter() - start)
 
-        yield success
-        yield duration
+            families.append(success)
+            families.append(duration)
+
+        return families
 
 
 class MetricsHandler(PromMetricsHandler):
@@ -119,11 +123,17 @@ class MetricsHandler(PromMetricsHandler):
 
     @property
     def current_registry(self) -> Optional[CollectorRegistry]:
-        return getattr(self.server, "registry", None) or getattr(self, "registry", None)
+        val = getattr(self.server, "registry", None)
+        if val is not None:
+            return val
+        return getattr(self, "registry", None)
 
     @property
     def current_active_collectors(self) -> List[BaseCollector]:
-        return getattr(self.server, "active_collectors", None) or getattr(self, "active_collectors", [])
+        val = getattr(self.server, "active_collectors", None)
+        if val is not None:
+            return val
+        return getattr(self, "active_collectors", [])
 
     @classmethod
     def factory(cls, registry: CollectorRegistry, active_collectors: Optional[List[BaseCollector]] = None) -> type:
@@ -240,8 +250,6 @@ def run_server(
     registry.register(DGXMetricsCollector(active_collectors, collection_lock))
 
     handler_cls = make_handler(registry, active_collectors)
-    MetricsHandler.registry = registry
-    MetricsHandler.active_collectors = active_collectors
 
     server_address = (host, port)
     server = ThreadingHTTPServer(server_address, handler_cls)
@@ -317,11 +325,30 @@ def main() -> None:
     )
 
     port_env = os.environ.get("METRICS_SERVER_PORT")
-    port = (
-        args.port
-        or (int(port_env) if port_env and port_env.isdigit() else None)
-        or server_cfg.get("port", 8000)
-    )
+    if args.port is not None:
+        port = args.port
+        if port <= 0 or port > 65535:
+            logger.error("Invalid --port '%s': port must be between 1 and 65535.", port)
+            raise ValueError(f"Invalid --port '{port}': port must be between 1 and 65535.")
+    elif port_env is not None and port_env != "":
+        try:
+            port = int(port_env)
+        except ValueError:
+            logger.error("Invalid METRICS_SERVER_PORT '%s': must be an integer between 1 and 65535.", port_env)
+            raise ValueError(f"Invalid METRICS_SERVER_PORT '{port_env}': must be an integer between 1 and 65535.")
+        if port <= 0 or port > 65535:
+            logger.error("Invalid METRICS_SERVER_PORT '%s': port must be between 1 and 65535.", port_env)
+            raise ValueError(f"Invalid METRICS_SERVER_PORT '{port_env}': port must be between 1 and 65535.")
+    else:
+        raw_port = server_cfg.get("port", 8000)
+        try:
+            port = int(raw_port)
+        except (ValueError, TypeError):
+            logger.error("Invalid server.port '%s' in configuration: must be an integer between 1 and 65535.", raw_port)
+            raise ValueError(f"Invalid server.port '{raw_port}' in configuration: must be an integer between 1 and 65535.")
+        if port <= 0 or port > 65535:
+            logger.error("Invalid server.port '%s' in configuration: must be between 1 and 65535.", raw_port)
+            raise ValueError(f"Invalid server.port '{raw_port}' in configuration: must be between 1 and 65535.")
 
     exit_code = run_server(host=host, port=int(port), config=config)
     sys.exit(exit_code)

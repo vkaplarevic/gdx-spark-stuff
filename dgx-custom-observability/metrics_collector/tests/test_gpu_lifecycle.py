@@ -43,34 +43,47 @@ class TestGPULifecycle(unittest.TestCase):
                     list(collector.collect())
             self.assertTrue(any("No compatible CUDA or NVIDIA tools/drivers detected" in m for m in cm.output))
 
-    def test_gpu_collector_fallback_when_nvidia_smi_fails(self):
+    def test_gpu_collector_transient_cli_failure_retries(self):
         """
-        Simulate nvidia-smi command failing (e.g. driver mismatch) permanently disabling CLI (GPU-F-07).
-        Pins D2: Single CLI failure disables CLI for process lifetime.
-        Fixes P1: Hermetic environment.
-        Fixes P9: Asserts exact call counts and state transition to CollectorUnavailable.
+        Verify transient nvidia-smi failure raises RuntimeError but keeps CLI enabled for retry (D2 / GPU-F-07).
         """
         with gpu_env(nvml=None, smi_path="/usr/bin/nvidia-smi"):
-            with patch("subprocess.run", side_effect=subprocess.SubprocessError("Failed to communicate with driver")) as mock_run:
+            with patch("subprocess.run", side_effect=subprocess.SubprocessError("Driver communication timeout")) as mock_run:
                 collector = GPUCollector("gpu", {})
                 self.assertTrue(collector._cli_available)
 
-                # First call raises RuntimeError, logs warning, and disables CLI
+                # First call raises RuntimeError and logs warning, but keeps CLI available
                 with self.assertLogs("collector.gpu", level="WARNING") as cm:
                     with self.assertRaises(RuntimeError):
                         list(collector.collect())
-                self.assertTrue(any("nvidia-smi CLI fallback failed" in m for m in cm.output))
-
-                self.assertFalse(collector._cli_available)
+                self.assertTrue(any("will retry on next scrape" in m for m in cm.output))
+                self.assertTrue(collector._cli_available)
                 self.assertEqual(mock_run.call_count, 1)
 
-                # Subsequent calls immediately raise CollectorUnavailable without retrying subprocess
-                with self.assertLogs("collector.gpu", level="WARNING"):
+                # Subsequent call retries subprocess invocation instead of being permanently disabled
+                with self.assertRaises(RuntimeError):
+                    list(collector.collect())
+                self.assertEqual(mock_run.call_count, 2)
+                self.assertTrue(collector._cli_available)
+
+    def test_gpu_collector_missing_binary_disables_cli(self):
+        """
+        Verify FileNotFoundError from missing nvidia-smi binary disables CLI permanently (D2).
+        """
+        with gpu_env(nvml=None, smi_path="/usr/bin/nvidia-smi"):
+            with patch("subprocess.run", side_effect=FileNotFoundError("nvidia-smi not found")) as mock_run:
+                collector = GPUCollector("gpu", {})
+                self.assertTrue(collector._cli_available)
+
+                with self.assertLogs("collector.gpu", level="WARNING") as cm:
                     with self.assertRaises(CollectorUnavailable):
                         list(collector.collect())
+                self.assertTrue(any("nvidia-smi binary not found" in m for m in cm.output))
+                self.assertFalse(collector._cli_available)
+
+                # Subsequent calls raise CollectorUnavailable without calling subprocess
                 with self.assertRaises(CollectorUnavailable):
                     list(collector.collect())
-
                 self.assertEqual(mock_run.call_count, 1)
 
     def test_collector_close_with_nvml(self):

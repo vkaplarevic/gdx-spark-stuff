@@ -93,22 +93,46 @@ These problems shape the infrastructure work in [§4](#4-test-infrastructure-pre
 
 ## 3. Defects and ambiguities found during the review
 
-Each item below has a test in this plan that **pins today's behaviour**. Please decide per item whether it is intended or a bug:
-- **If intended:** the test stays as written.
-- **If it's a bug:** flip the test to the desired behaviour and mark it `@unittest.expectedFailure` until it's fixed (the interface doesn't change).
+| ID | Location | Status | Behaviour before fix | Resolution / How fixed | Verified by |
+|---|---|---|---|---|---|
+| D1 | `gpu.py` `_collect_via_cli` L299/L306 | **[FIXED]** | The row filter accepted `len(r) >= 13`, but tuple unpacking took exactly 13 values. A row with ≥14 columns raised `ValueError` and disabled CLI. | Generic row slicing `cols[:13]` and smart middle-column recombination when commas appear in unquoted GPU names. Extra columns no longer crash unpacking. | `test_gpu_cli.py` (`test_extra_columns_handled_generically`, `test_gpu_name_with_comma_handled_generically`) |
+| D2 | `gpu.py` `collect` L168-171 | **[FIXED]** | One transient CLI failure (timeout, `CalledProcessError`) set `_cli_available = False` for the life of the process. | Transient errors now raise `RuntimeError` and permit retry on subsequent scrapes. Only `FileNotFoundError` (missing binary) permanently disables CLI. | `test_gpu_lifecycle.py` (`test_gpu_collector_transient_cli_failure_retries`, `test_gpu_collector_missing_binary_disables_cli`) |
+| D3 | `gpu.py` `_parse_float` | **[FIXED]** | `"nan"`, `"inf"`, and `"-inf"` parsed to IEEE special values and were emitted as gauge samples. | Added checks for `math.isnan(val)` and `math.isinf(val)`, returning `None` so special float values are cleanly omitted. | `test_gpu_cli.py` (`test_parse_float_rejects_nan_and_inf`) |
+| D4 | `registry.py` `build_collectors` | **[FIXED]** | A non-dict config such as `collectors: {gpu: true}` raised `AttributeError`. If one collector's constructor raised, startup crashed and no collectors were built. | Bools (`{gpu: true}`) are normalized to `{"enabled": bool}`. Non-dict configs log a warning and skip. Constructor exceptions are caught and logged with `exc_info=True`, isolating failures so healthy collectors build successfully. | `test_registry.py` (`test_build_boolean_config_handled`, `test_build_invalid_non_dict_config_skips_with_warning`, `test_build_constructor_exception_isolated`) |
+| D5 | `config.py` `load_config` | **[FIXED]** | If YAML was invalid at an explicit or candidate path, the code logged "Using defaults" but continued to try the next candidate, silently loading fallback config files. | When an existing file fails YAML parsing or does not contain a mapping (e.g. list or scalar), a warning is logged and a deep copy of `DEFAULT_CONFIG` is returned immediately without candidate fallthrough. | `test_config.py` (`test_load_config_invalid_yaml_returns_defaults_without_fallthrough`, `test_load_config_non_mapping_yaml_returns_defaults`) |
+| D6 | `main.py` `main()` | **[FIXED]** | `--port 0` and `METRICS_SERVER_PORT=0` were falsy, silently falling through. Non-numeric env port was ignored. | Strict port validation added: `--port 0`, negative ports, ports > 65535, or non-numeric `METRICS_SERVER_PORT` raise `ValueError` and fail startup immediately. | `test_main_cli.py` (`test_port_zero_arg_fails_startup`, `test_invalid_env_port_non_numeric_fails_startup`, `test_invalid_env_port_zero_fails_startup`) |
+| D7 | `main.py` `DGXMetricsCollector.collect` | **[FIXED]** | The generator held `self.lock` across `yield`s to the consumer, keeping the lock acquired if iteration was abandoned. | Replaced generator lock-hold with list gathering under `with self.lock:`, returning `families` after releasing the lock. Hardware queries remain synchronized without exposing the lock to external consumers. | `test_dgx_metrics_collector.py` (`test_lock_held_during_child_collect_and_released_before_return`) |
+| D8 | `main.py` `current_active_collectors` | **[FIXED]** | It used `or`, so a server whose `active_collectors == []` fell back to stale class attributes. | Changed fallback check from `or` to explicit `if val is not None:` on both `current_active_collectors` and `current_registry`. | `test_http_handler.py` (`test_empty_server_collectors_does_not_fallback_to_stale_class_attr`) |
+| D9 | `check_dashboards.py` | **[AS INTENDED]** | `ALLOWED_PREFIXES` contains `"up"`, so tokens starting with `up` (e.g. `upper`) are reported as referenced metrics. | Left as intended per instruction. Only impacts dashboard reporting logs. | N/A |
+| D10 | `gpu.py` CLI path | **[AS INTENDED]** | CLI path does not query energy, so `dgx_gpu_energy_joules_total` is never emitted on CLI-only hosts. | Retained as NVML-only metric. NVML DGX hardware emits cumulative energy for Grafana panels; CLI fallback cleanly omits unsupported metrics without crashing. | `test_gpu_cli.py` (`test_gpu_collector_cli_success`), `test_contracts.py` |
 
-| ID | Location | Behaviour today | Pinned by |
-|---|---|---|---|
-| D1 | `gpu.py` `_collect_via_cli` L299/L306 | The row filter accepts `len(r) >= 13`, but the tuple unpacking takes exactly 13 values. A row with ≥14 columns (for example a future extra field, or a GPU name containing a comma, since nvidia-smi doesn't quote CSV) raises `ValueError`. That becomes a `RuntimeError` **and the CLI is disabled for good**. I verified this. | GPU-C-09 |
-| D2 | `gpu.py` `collect` L168-171 | One transient CLI failure (timeout, `CalledProcessError`) sets `_cli_available = False` for the life of the process. There is no retry or recovery. | GPU-F-07 |
-| D3 | `gpu.py` `_parse_float` | `"nan"`, `"inf"`, and `"-inf"` parse to IEEE special values and are emitted as samples. I verified this. | GPU-P-01 |
-| D4 | `registry.py` `build_collectors` | A non-dict config such as `collectors: {gpu: true}` raises `AttributeError` and stops startup. If one collector's constructor raises, the exception propagates and **no** collectors are built. | REG-08, REG-09 |
-| D5 | `config.py` `load_config` | If the YAML is invalid at an explicit `path`, the code logs "Using defaults" but then **tries the next candidate**. That can silently load `metrics_collector/config.yaml` instead of the defaults. A top-level YAML list or scalar is caught the same way. | CFG-11, CFG-12 |
-| D6 | `main.py` `main()` | `--port 0` and `METRICS_SERVER_PORT=0` are falsy, so they fall through to the next source. A non-numeric env port is silently ignored. | CLI-06, CLI-07 |
-| D7 | `main.py` `DGXMetricsCollector.collect` | The generator holds `self.lock` across `yield`s to the consumer. This is safe when the registry fully iterates the generator. An abandoned generator keeps the lock until it is garbage-collected. | DGX-08, DGX-09 |
-| D8 | `main.py` `current_active_collectors` | It uses `or`, so a server whose `active_collectors == []` falls back to the class attribute, which `run_server` may have left stale (see P3). | HTTP-14 |
-| D9 | `check_dashboards.py` | `ALLOWED_PREFIXES` contains `"up"`, so any token starting with `up` (for example `upper`) is reported as a referenced metric. This only affects reporting. | CD-09 |
-| D10 | `gpu.py` CLI path | The CLI path doesn't query energy, so `dgx_gpu_energy_joules_total` is **never** emitted on CLI-only hosts. The dashboard uses this metric in 2 panels. | GPU-C-02, CON-02 |
+### 3.1 Implementation Details of Defect Fixes
+
+- **D1: Generic CLI CSV Unpacking & Recombination (`gpu.py`):**
+  Updated `_collect_via_cli` to slice `cols[:13]` when parsing nvidia-smi CSV rows with $\ge 13$ fields. In cases where unquoted GPU product names contain commas (e.g. `"NVIDIA RTX 4000 Ada Generation, 20GB"`), the parser identifies when the final column is a valid numeric clock/metric and extracts tail metric columns `cols[-10:]` while joining the intermediate tokens `cols[2:-10]`, properly handling model numbers or alphanumeric drivers without column shift.
+- **D2: Transient Error Retry for nvidia-smi CLI (`gpu.py`):**
+  Updated `collect()` exception handling. Subprocess timeouts and driver communication errors (`subprocess.SubprocessError`) now log a warning and raise `RuntimeError`, keeping `_cli_available = True` to enable retries on subsequent scrapes. Only missing executable (`FileNotFoundError`) permanently disables the CLI and transitions to `CollectorUnavailable`.
+- **D3: IEEE Float NaN & Inf Rejection (`gpu.py`):**
+  Enhanced `_parse_float` with `math.isnan(val)` and `math.isinf(val)` checks. Special float representations (`"nan"`, `"inf"`, `"-inf"`) are rejected and return `None`, preventing spurious Prometheus gauge samples.
+- **D4: Robust Collector Registry Configuration & Fault Isolation (`registry.py`):**
+  In `build_collectors`:
+  - Added upfront guard against non-mapping `configs` inputs (e.g. `collectors: ["gpu"]`), logging a warning and returning `[]` rather than crashing with `AttributeError`.
+  - Boolean config values (e.g. `gpu: true` or `gpu: false`) are converted to `{"enabled": bool}`.
+  - Invalid non-dict/non-bool inputs log a warning and are skipped.
+  - Collector instantiation is wrapped in `try...except`, logging an error with traceback while allowing healthy collectors to be instantiated.
+- **D5: Strict Config Candidate Fallthrough Termination (`config.py`):**
+  In `load_config()`, if an explicit path or `METRICS_CONFIG_PATH` is passed:
+  - If the specified file does not exist, a warning is logged and defaults are returned immediately without falling through to relative candidates.
+  - If the file exists but fails YAML parsing or does not contain a mapping (such as a top-level YAML sequence or scalar), a warning is logged and defaults are returned immediately.
+  Relative discovery candidates are only evaluated when no explicit path was requested.
+- **D6: Strict Startup Port Validation (`main.py`):**
+  In `main()`, validated both CLI `--port` arguments, `METRICS_SERVER_PORT` environment variables, and `server.port` configuration:
+  - Port `0`, negative numbers, ports $> 65535$, or non-numeric strings immediately log an error and raise `ValueError`, failing startup loudly instead of falling back to default port 8000.
+  - String-encoded integer ports in configuration (e.g. `port: "8000"`) are safely coerced to integers.
+- **D7: Lock Release Prior to Metric Exposition (`main.py`):**
+  In `DGXMetricsCollector.collect()`, child collectors are executed and metric families are accumulated into a `families: List[Metric]` list while holding `self.lock`. The lock is released upon exiting the `with self.lock:` block before returning `families`. An abandoned iterator or paused consumer cannot hold the lock.
+- **D8: Strict Attribute Existence Check in MetricsHandler (`main.py`):**
+  In `MetricsHandler.current_active_collectors` and `MetricsHandler.current_registry`, replaced truthiness checks (`getattr(...) or ...`) with `if val is not None:`. This ensures that an empty active collector list `[]` is preserved and does not fall back to stale class-level attributes. Furthermore, eliminated direct mutation of `MetricsHandler.registry` and `MetricsHandler.active_collectors` on the base class in `run_server()`.
 
 ---
 
