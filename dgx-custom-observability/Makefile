@@ -15,7 +15,7 @@ export IMAGE_NAME
 export IMAGE_TAG
 export IMAGE
 
-.PHONY: help build build-nc run test check-dashboards check-endpoints up down restart logs status clean
+.PHONY: help build build-nc run test coverage check-dashboards check-endpoints up down restart logs status clean
 
 help: ## Show this help message
 	@echo "Usage: make [target]"
@@ -36,7 +36,11 @@ run: ## Run standalone metrics collector with GPU/CDI auto-fallback
 
 test: ## Run local Python unit tests
 	@echo "==> Running unit tests"
-	$(PYTHON) -m unittest discover -s metrics_collector/tests
+	$(PYTHON) -m unittest discover -s metrics_collector/tests -t .
+
+coverage: ## Run unit tests with branch coverage
+	$(PYTHON) -m coverage run -m unittest discover -s metrics_collector/tests -t .
+	$(PYTHON) -m coverage report -m
 
 check-dashboards: ## Validate Grafana dashboards JSON schema and metric conventions
 	@echo "==> Validating Grafana dashboards"

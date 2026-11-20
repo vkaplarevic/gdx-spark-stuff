@@ -1,23 +1,30 @@
+"""Unit tests for check_endpoints script functions and CLI (P5, P7)."""
+
 import contextlib
 import io
 import json
 import subprocess
 import sys
-import threading
 import unittest
-from http.server import ThreadingHTTPServer
-from prometheus_client import CollectorRegistry
+from unittest.mock import patch
+from urllib.error import URLError
+
 from prometheus_client.core import GaugeMetricFamily
-from metrics_collector.src.core.collector import BaseCollector
-from metrics_collector.src.main import DGXMetricsCollector, make_handler
+
+from metrics_collector.tests.helpers import (
+    StaticCollector,
+    capture_stdout,
+    running_exporter,
+)
 from scripts.check_endpoints import (
+    Colors,
     build_target_url,
     fetch_url,
     format_value,
+    main as check_endpoints_main,
     parse_prometheus_text,
     print_healthz,
     print_metrics,
-    Colors,
 )
 
 
@@ -54,29 +61,17 @@ class TestCheckEndpointsScript(unittest.TestCase):
         self.assertEqual(families[0].samples[0].labels["gpu"], "0")
         self.assertEqual(families[0].samples[0].value, 0.75)
 
-    def test_live_server_query(self):
-        """Start a local test exporter and run check_endpoints functions and CLI against it."""
-        class MockCollector(BaseCollector):
-            def describe(self):
-                yield GaugeMetricFamily("dgx_test_gauge", "Test gauge doc", labels=["dev"])
-            def collect(self):
-                fam = GaugeMetricFamily("dgx_test_gauge", "Test gauge doc", labels=["dev"])
-                fam.add_metric(["dev0"], 42.0)
-                yield fam
+    def test_endpoints_inspection_functions(self):
+        """
+        Verify fetch_url, print_healthz, and print_metrics with running_exporter.
+        Fixes P5: Replaces repeated server start/stop boilerplate with running_exporter helper.
+        """
+        fam = GaugeMetricFamily("dgx_test_gauge", "Test gauge doc", labels=["dev"])
+        fam.add_metric(["dev0"], 42.0)
+        desc = GaugeMetricFamily("dgx_test_gauge", "Test gauge doc", labels=["dev"])
+        coll = StaticCollector("mock", families=[fam], describe=[desc])
 
-        coll = MockCollector("mock", {})
-        lock = threading.Lock()
-        registry = CollectorRegistry(auto_describe=False)
-        registry.register(DGXMetricsCollector([coll], lock))
-
-        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(registry, [coll]))
-        host, port = server.server_address
-        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
-        server_thread.start()
-
-        try:
-            base_url = f"http://{host}:{port}"
-
+        with running_exporter([coll]) as base_url:
             # 1. Test fetch_url /healthz
             status, body, latency, _ = fetch_url(f"{base_url}/healthz")
             self.assertEqual(status, 200)
@@ -110,45 +105,87 @@ class TestCheckEndpointsScript(unittest.TestCase):
             self.assertTrue(ok)
             self.assertIn("dgx_test_gauge", buf_m.getvalue())
 
-            # 5. Test CLI execution via subprocess
+    def test_main_in_process_success(self):
+        """
+        Verify check_endpoints main() executes in-process and returns exit code 0 (CE-29, CE-30).
+        Fixes P7: Tests argument parsing and main() logic directly in-process under code coverage.
+        """
+        fam = GaugeMetricFamily("dgx_test_gauge", "Test gauge doc", labels=["dev"])
+        fam.add_metric(["dev0"], 42.0)
+        coll = StaticCollector("mock", families=[fam])
+
+        with running_exporter([coll]) as base_url:
+            host, port = base_url.replace("http://", "").split(":")
+            argv = ["check_endpoints.py", "--host", host, "--port", port, "--no-color"]
+            with patch.object(sys, "argv", argv), capture_stdout() as out:
+                ret = check_endpoints_main()
+
+            self.assertEqual(ret, 0)
+            out_str = out.getvalue()
+            self.assertIn("HEALTH CHECK: /healthz", out_str)
+            self.assertIn("HEALTHY", out_str)
+            self.assertIn("PROMETHEUS METRICS: /metrics", out_str)
+            self.assertIn("dgx_test_gauge", out_str)
+
+    def test_main_in_process_json_filtered(self):
+        """
+        Verify check_endpoints main() with --json and filter in-process (CE-33).
+        Fixes P7: Verifies JSON structure and exit code under in-process execution.
+        """
+        fam = GaugeMetricFamily("dgx_test_gauge", "Test gauge doc", labels=["dev"])
+        fam.add_metric(["dev0"], 42.0)
+        coll = StaticCollector("mock", families=[fam])
+
+        with running_exporter([coll]) as base_url:
+            host, port = base_url.replace("http://", "").split(":")
+            argv = [
+                "check_endpoints.py",
+                "--host",
+                host,
+                "--port",
+                port,
+                "--metrics",
+                "-f",
+                "dgx_test_gauge",
+                "--json",
+            ]
+            with patch.object(sys, "argv", argv), capture_stdout() as out:
+                ret = check_endpoints_main()
+
+            self.assertEqual(ret, 0)
+            json_metrics = json.loads(out.getvalue())
+            self.assertTrue(any(m["name"] == "dgx_test_gauge" for m in json_metrics))
+
+    def test_main_in_process_connection_error(self):
+        """
+        Verify check_endpoints main() handles connection failures cleanly (CE-31).
+        Fixes P7: Covers error handling branches in-process.
+        """
+        argv = ["check_endpoints.py", "--host", "127.0.0.1", "--port", "1", "--no-color", "-t", "0.5"]
+        with patch.object(sys, "argv", argv), capture_stdout() as out:
+            ret = check_endpoints_main()
+
+        self.assertEqual(ret, 1)
+        out_str = out.getvalue()
+        self.assertIn("[ERROR] Failed to reach", out_str)
+        self.assertIn("Hint:", out_str)
+
+    def test_subprocess_smoke(self):
+        """Lightweight subprocess smoke test verifying check_endpoints as standalone CLI."""
+        fam = GaugeMetricFamily("dgx_test_gauge", "Test gauge doc", labels=["dev"])
+        fam.add_metric(["dev0"], 42.0)
+        coll = StaticCollector("mock", families=[fam])
+
+        with running_exporter([coll]) as base_url:
+            host, port = base_url.replace("http://", "").split(":")
             res = subprocess.run(
-                [sys.executable, "scripts/check_endpoints.py", "--host", host, "--port", str(port), "--no-color"],
+                [sys.executable, "scripts/check_endpoints.py", "--host", host, "--port", port, "--no-color"],
                 capture_output=True,
                 text=True,
             )
             self.assertEqual(res.returncode, 0)
-            self.assertIn("HEALTH CHECK: /healthz", res.stdout)
             self.assertIn("HEALTHY", res.stdout)
-            self.assertIn("PROMETHEUS METRICS: /metrics", res.stdout)
             self.assertIn("dgx_test_gauge", res.stdout)
-            self.assertIn("dev0", res.stdout)
-            self.assertIn("42", res.stdout)
-
-            # 6. Test CLI with --metrics and -f filter
-            res_filtered = subprocess.run(
-                [
-                    sys.executable,
-                    "scripts/check_endpoints.py",
-                    "--host",
-                    host,
-                    "--port",
-                    str(port),
-                    "--metrics",
-                    "-f",
-                    "dgx_test_gauge",
-                    "--json",
-                ],
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(res_filtered.returncode, 0)
-            json_metrics = json.loads(res_filtered.stdout)
-            self.assertTrue(any(m["name"] == "dgx_test_gauge" for m in json_metrics))
-
-        finally:
-            server.shutdown()
-            server.server_close()
-            server_thread.join(timeout=2)
 
 
 if __name__ == "__main__":

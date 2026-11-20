@@ -1,0 +1,5 @@
+0, GPU-short, NVIDIA RTX
+not, enough, columns
+
+1, GPU-valid-uuid, NVIDIA RTX 3090, 535.129, 50, 30, 24576, 10240, 52, 220.0, 350.0, 1750, 9500
+invalid,row,with,too,few

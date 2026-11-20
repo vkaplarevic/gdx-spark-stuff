@@ -31,17 +31,63 @@ I measured coverage with `coverage run --source=metrics_collector/src,scripts` (
 
 These problems shape the infrastructure work in [§4](#4-test-infrastructure-prerequisites). Fix them first, before adding new tests.
 
-| # | Problem | Evidence | Consequence |
-|---|---|---|---|
-| P1 | **Tests depend on the host.** `GPUCollector(...)` is built without patching `shutil.which` or `pynvml` in `test_collector_close`, `test_gpu_collector_nvml_success`, `test_gpu_collector_cli_success`, `test_describe_and_auto_describe_registry`, and `test_unsupported_signal_logged_once`. | This dev venv has **no `pynvml`**, but `/usr/bin/nvidia-smi` exists. So the constructor takes a different path here than in CI (no GPU) or in the container (with `pynvml` and a GPU). `test_collector_close` calls the real `nvmlShutdown()` on a DGX. | The same suite runs different code on different machines. Failures can't be reproduced, and branches look covered when they aren't. |
-| P2 | **Global registry pollution.** `test_custom_collector_registration` adds `mock_accel` to the module-global `COLLECTOR_REGISTRY` and never removes it. | `COLLECTOR_REGISTRY` is a module-level dict. | Later tests (`main --list`, `build_collectors`) depend on test order. |
-| P3 | **Class-attribute pollution in the handler.** `run_server()` sets `MetricsHandler.registry` and `MetricsHandler.active_collectors` on the base class. | `main.py` L243-244 | Once `run_server` is tested, every later handler test inherits stale state unless the suite restores these attributes. |
-| P4 | **One large test class.** 20 unrelated tests sit in `TestCollectorsAndPrometheusExporter`. | `test_collectors.py` | Hard to see what is covered. You can't run "just the GPU tests". |
-| P5 | **Repeated boilerplate.** The HTTP server start/stop block appears 4 times. The `MockColl` registry wrapper appears 3 times. | | Hard to maintain, and timeouts and cleanup drift apart between copies. |
-| P6 | **Misleading test name.** `test_registry_empty_conf` passes `{"gpu": {"enabled": True}}`, not an empty or `None` config. | L382-386 | The `conf = conf or {}` and `configs = configs or {}` branches are not actually tested. |
-| P7 | **CLI tested only through `subprocess`.** `check_endpoints.main()` is not measured by coverage. Failures are coarse (exit code only). | `test_live_server_query` steps 5-6 | 48% coverage on a script whose main job is argument handling. |
-| P8 | **`load_config()` can't be tested as written.** Its last candidate, `dirname(__file__)/../config.yaml`, always exists in the repo, so the "return defaults" branch only runs if `os.path.exists` is patched. | `config.py` L46 | Tests must patch `os.path.exists` or chdir to a temp dir and control every candidate. |
-| P9 | **Some assertions are too weak.** Several tests check that something is present but not how often or what it contains. Examples: the "logged once" test checks presence, not count. The CLI-success test skips `memory_*` and `memory_bandwidth_*`. | | Regressions such as duplicate warnings or wrong MiB→byte conversion would pass. |
+| # | Problem | Status | Evidence | Consequence |
+|---|---|---|---|---|
+| P1 | **Tests depend on the host.** `GPUCollector(...)` is built without patching `shutil.which` or `pynvml` in `test_collector_close`, `test_gpu_collector_nvml_success`, `test_gpu_collector_cli_success`, `test_describe_and_auto_describe_registry`, and `test_unsupported_signal_logged_once`. | **[FIXED]** | This dev venv has **no `pynvml`**, but `/usr/bin/nvidia-smi` exists. So the constructor takes a different path here than in CI (no GPU) or in the container (with `pynvml` and a GPU). `test_collector_close` calls the real `nvmlShutdown()` on a DGX. | The same suite runs different code on different machines. Failures can't be reproduced, and branches look covered when they aren't. |
+| P2 | **Global registry pollution.** `test_custom_collector_registration` adds `mock_accel` to the module-global `COLLECTOR_REGISTRY` and never removes it. | **[FIXED]** | `COLLECTOR_REGISTRY` is a module-level dict. | Later tests (`main --list`, `build_collectors`) depend on test order. |
+| P3 | **Class-attribute pollution in the handler.** `run_server()` sets `MetricsHandler.registry` and `MetricsHandler.active_collectors` on the base class. | **[FIXED]** | `main.py` L243-244 | Once `run_server` is tested, every later handler test inherits stale state unless the suite restores these attributes. |
+| P4 | **One large test class.** 20 unrelated tests sit in `TestCollectorsAndPrometheusExporter`. | **[FIXED]** | `test_collectors.py` | Hard to see what is covered. You can't run "just the GPU tests". |
+| P5 | **Repeated boilerplate.** The HTTP server start/stop block appears 4 times. The `MockColl` registry wrapper appears 3 times. | **[FIXED]** | | Hard to maintain, and timeouts and cleanup drift apart between copies. |
+| P6 | **Misleading test name.** `test_registry_empty_conf` passes `{"gpu": {"enabled": True}}`, not an empty or `None` config. | **[FIXED]** | L382-386 | The `conf = conf or {}` and `configs = configs or {}` branches are not actually tested. |
+| P7 | **CLI tested only through `subprocess`.** `check_endpoints.main()` is not measured by coverage. Failures are coarse (exit code only). | **[FIXED]** | `test_live_server_query` steps 5-6 | 48% coverage on a script whose main job is argument handling. |
+| P8 | **`load_config()` can't be tested as written.** Its last candidate, `dirname(__file__)/../config.yaml`, always exists in the repo, so the "return defaults" branch only runs if `os.path.exists` is patched. | **[FIXED]** | `config.py` L46 | Tests must patch `os.path.exists` or chdir to a temp dir and control every candidate. |
+| P9 | **Some assertions are too weak.** Several tests check that something is present but not how often or what it contains. Examples: the "logged once" test checks presence, not count. The CLI-success test skips `memory_*` and `memory_bandwidth_*`. | **[FIXED]** | | Regressions such as duplicate warnings or wrong MiB→byte conversion would pass. |
+
+### Implementation Details of Fixes
+
+- **P1: [FIXED] Hermetic test environment isolating host GPU / NVML / nvidia-smi:**
+  Implemented `FakeNVML`, `gpu_env(nvml=..., smi_path=...)`, and `make_gpu_collector(nvml=..., smi_path=...)` in `metrics_collector/tests/helpers.py`. All tests that construct `GPUCollector` (`test_gpu_nvml.py`, `test_gpu_cli.py`, `test_gpu_lifecycle.py`, `test_dgx_metrics_collector.py`) now run inside `gpu_env` or with `make_gpu_collector`, completely isolating `sys.modules["pynvml"]` and patching `shutil.which`. Host `/usr/bin/nvidia-smi` and host drivers are never executed, and `test_collector_close` calls fake `nvmlShutdown()` instead of real host NVML.
+- **P2: [FIXED] Global registry pollution isolation:**
+  Implemented `IsolatedGlobalsMixin` in `helpers.py`. In `setUp()`, it takes a snapshot copy of `COLLECTOR_REGISTRY`. In `tearDown()`, it clears and restores `COLLECTOR_REGISTRY` to its clean pre-test state. Mixed into `TestRegistry`, preventing dynamic registrations (such as `@register_collector("mock_accel")`) from polluting subsequent tests regardless of test execution order.
+- **P3: [FIXED] Handler class-attribute and logger pollution isolation:**
+  Extended `IsolatedGlobalsMixin` in `helpers.py` to snapshot `MetricsHandler.registry`, `MetricsHandler.active_collectors`, root logger handlers, and root logger log level in `setUp()`, and restore them in `tearDown()`. Mixed into `TestHTTPHandler` and `TestRegistry`, ensuring stale server state or altered logging levels never leak between tests.
+- **P4: [FIXED] Decomposed monolithic test class into modular test suite:**
+  Decomposed `TestCollectorsAndPrometheusExporter` in `test_collectors.py` into focused, domain-specific test modules per §4.1:
+  - `metrics_collector/tests/test_registry.py` (registry registration and factory logic)
+  - `metrics_collector/tests/test_config.py` (deep_merge and load_config)
+  - `metrics_collector/tests/test_gpu_nvml.py` (NVML query metrics and unsupported signal deduplication)
+  - `metrics_collector/tests/test_gpu_cli.py` (nvidia-smi CLI execution, CSV parsing, and GB10 fixtures)
+  - `metrics_collector/tests/test_gpu_lifecycle.py` (lifecycle, close, and fallback state machine)
+  - `metrics_collector/tests/test_dgx_metrics_collector.py` (orchestration, failure isolation, and self-metrics)
+  - `metrics_collector/tests/test_http_handler.py` (HTTP endpoints /metrics, /healthz, /, 404, and concurrency)
+  - `metrics_collector/tests/test_core_collector.py` (BaseCollector ABC contracts)
+  The monolithic `test_collectors.py` file was deleted. Developers can now run specific target suites (e.g. `python -m unittest metrics_collector/tests/test_gpu_nvml.py`).
+- **P5: [FIXED] Eliminated repeated boilerplate across tests:**
+  Created reusable test fixtures in `helpers.py`:
+  - `running_exporter(collectors, registry=None)` context manager replaces the repeated 4-copy HTTP server setup/teardown boilerplate with deterministic port allocation and guaranteed cleanup.
+  - `fams_to_registry(fams)` replaces the 3 repeated `MockColl` boilerplate classes to quickly inspect metric sample values via a temporary registry.
+  - `StaticCollector` and `RaisingCollector` provide reusable test doubles across orchestrator and handler tests.
+- **P6: [FIXED] Clarified and expanded registry empty/None config testing:**
+  Replaced the misleading `test_registry_empty_conf` with dedicated tests in `test_registry.py`:
+  - `test_build_none_or_empty_returns_empty_list`: directly verifies `build_collectors(None) == []` and `build_collectors({}) == []`, covering `configs or {}`.
+  - `test_build_null_entry_defaults_enabled`: verifies `{"mock_stub": None}` constructs the collector with `config={}` and `enabled=True`, covering `conf or {}`.
+  - `test_build_skips_disabled`: verifies disabled collectors are skipped without calling their constructors.
+- **P7: [FIXED] Tested check_endpoints CLI directly in-process:**
+  In `test_check_endpoints.py`, added in-process tests for `scripts/check_endpoints.py::main()` (`test_main_in_process_success`, `test_main_in_process_json_filtered`, `test_main_in_process_connection_error`) using `capture_stdout` and patched `sys.argv`. This directly tests argument parsing, formatting, error branches, and exit codes under code coverage without spawning subprocesses, while retaining a lightweight `test_subprocess_smoke` test for external invocation.
+- **P8: [FIXED] Hermetic load_config() test suite:**
+  Implemented hermetic tests for `load_config()` in `test_config.py` using `tempfile.TemporaryDirectory()`, temporary working directories via `os.chdir`, and patching `os.path.exists`:
+  - `test_load_config_explicit_path`: tests loading explicit file.
+  - `test_load_config_env_var_override`: tests `METRICS_CONFIG_PATH`.
+  - `test_load_config_explicit_path_beats_env_var`: verifies candidate precedence.
+  - `test_load_config_cwd_candidate`: verifies cwd `config.yaml` candidate.
+  - `test_load_config_no_candidates_returns_defaults_copy`: patches `os.path.exists` to return False, guaranteeing the fallback branch returning a deep copy of `DEFAULT_CONFIG` is reached and verified.
+- **P9: [FIXED] Strengthened assertions across all tests:**
+  Audited and strengthened test assertions throughout the suite:
+  - `test_unsupported_signal_logged_once`: asserts exact log message count (`len(matching_logs) == 1`) and verifies subsequent calls produce zero duplicate log records.
+  - `test_gpu_collector_cli_success`: asserts all 9 CLI metrics including MiB-to-bytes conversion (`24576 * 1024 * 1024`), used bytes, bandwidth utilization ratio (`0.50`), and asserts absence of `dgx_gpu_energy_joules_total` (pins D10).
+  - `test_gpu_collector_nvml_success`: asserts `memory_total_bytes` and `memory_used_bytes` in addition to utilization, temp, power, energy, and clock frequencies.
+  - `test_deep_merge_nested_override_preserves_siblings`: verifies siblings (`server.host`, `server.port`, `logging.level`) remain intact and verifies input immutability.
+  - `test_gpu_collector_fallback_warning_logged_once`: asserts exactly 1 warning log across 3 repeated `collect()` calls.
 
 ---
 
