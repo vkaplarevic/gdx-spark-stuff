@@ -15,7 +15,7 @@ export IMAGE_NAME
 export IMAGE_TAG
 export IMAGE
 
-.PHONY: help build build-nc run test check-dashboards up down restart logs status clean
+.PHONY: help build build-nc run test check-dashboards check-endpoints up down restart logs status clean
 
 help: ## Show this help message
 	@echo "Usage: make [target]"
@@ -41,6 +41,10 @@ test: ## Run local Python unit tests
 check-dashboards: ## Validate Grafana dashboards JSON schema and metric conventions
 	@echo "==> Validating Grafana dashboards"
 	$(PYTHON) scripts/check_dashboards.py
+
+check-endpoints: ## Query and inspect exporter /healthz and /metrics endpoints
+	@echo "==> Querying Prometheus exporter endpoints"
+	$(PYTHON) scripts/check_endpoints.py $(ARGS)
 
 up: ## Start the full observability stack (with automatic GPU/CDI check & fallback)
 	./run_docker.sh compose-up

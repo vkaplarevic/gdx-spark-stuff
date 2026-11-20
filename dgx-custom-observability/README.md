@@ -379,6 +379,23 @@ If Docker daemon reports `failed to discover GPU vendor from CDI: no known GPU v
 - **Node Exporter**: `http://<your-dgx-ip>:9100/metrics`
 - **DGX Custom Metrics Exporter**: `http://<your-dgx-ip>:8000/metrics` (Health check: `http://<your-dgx-ip>:8000/healthz`)
 
+### Inspecting Exporter Endpoints (CLI)
+A CLI tool is available in `scripts/check_endpoints.py` to inspect and pretty-print `/healthz` and `/metrics`:
+```bash
+# Query default localhost:8000 (both endpoints)
+python scripts/check_endpoints.py
+# or via Makefile
+make check-endpoints
+
+# Query remote host or custom port
+python scripts/check_endpoints.py --host 192.168.1.50 --port 8000
+python scripts/check_endpoints.py http://remote-node:8000
+
+# Query only health check or only metrics with pattern filter
+python scripts/check_endpoints.py --healthz
+python scripts/check_endpoints.py --metrics -f dgx_gpu
+```
+
 ### Running Unit Tests Locally
 ```bash
 python3 -m unittest discover -s metrics_collector/tests
