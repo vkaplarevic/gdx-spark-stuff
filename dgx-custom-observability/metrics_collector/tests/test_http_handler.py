@@ -52,19 +52,24 @@ class TestHTTPHandler(IsolatedGlobalsMixin, unittest.TestCase):
                 self.assertIn("dgx_test_metric", body)
                 self.assertNotIn("dgx_scrape_collector_success", body)
 
-            # 4. Test /healthz (HTTP-06)
-            with urllib.request.urlopen(f"{base_url}/healthz") as resp:
-                self.assertEqual(resp.status, 200)
-                self.assertIn("application/json", resp.headers.get("Content-Type", ""))
-                data = json.loads(resp.read().decode("utf-8"))
-                self.assertEqual(data.get("status"), "healthy")
-                self.assertIn("test_coll", data.get("collectors", []))
+            # 4. Test /healthz and /health alias (HTTP-06)
+            for health_path in ("/healthz", "/health", "/healthz/"):
+                with urllib.request.urlopen(f"{base_url}{health_path}") as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertIn("application/json", resp.headers.get("Content-Type", ""))
+                    raw = resp.read()
+                    self.assertEqual(int(resp.headers.get("Content-Length", "0")), len(raw))
+                    data = json.loads(raw.decode("utf-8"))
+                    self.assertEqual(data.get("status"), "healthy")
+                    self.assertIn("test_coll", data.get("collectors", []))
 
             # 5. Test root / doc (HTTP-09)
             with urllib.request.urlopen(f"{base_url}/") as resp:
                 self.assertEqual(resp.status, 200)
-                body = resp.read().decode("utf-8")
-                self.assertIn("DGX Extensible System & GPU Prometheus Metrics Exporter", body)
+                self.assertEqual(resp.headers.get("Content-Type"), "text/plain; charset=utf-8")
+                raw = resp.read()
+                self.assertEqual(int(resp.headers.get("Content-Length", "0")), len(raw))
+                self.assertIn("DGX Extensible System & GPU Prometheus Metrics Exporter", raw.decode("utf-8"))
 
             # 6. Test 404 (HTTP-10)
             with self.assertRaises(urllib.error.HTTPError) as ctx:
@@ -89,12 +94,28 @@ class TestHTTPHandler(IsolatedGlobalsMixin, unittest.TestCase):
                 self.assertIn("version=0.0.4", content_type)
                 self.assertEqual(len(resp.read()), 0)
 
-            # HEAD /healthz
-            req = urllib.request.Request(f"{base_url}/healthz", method="HEAD")
+            # HEAD /healthz and /health
+            for health_path in ("/healthz", "/health"):
+                req = urllib.request.Request(f"{base_url}{health_path}", method="HEAD")
+                with urllib.request.urlopen(req) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertIn("application/json", resp.headers.get("Content-Type", ""))
+                    self.assertGreater(int(resp.headers.get("Content-Length", "0")), 0)
+                    self.assertEqual(len(resp.read()), 0)
+
+            # HEAD /
+            req = urllib.request.Request(f"{base_url}/", method="HEAD")
             with urllib.request.urlopen(req) as resp:
                 self.assertEqual(resp.status, 200)
-                self.assertIn("application/json", resp.headers.get("Content-Type", ""))
+                self.assertEqual(resp.headers.get("Content-Type"), "text/plain; charset=utf-8")
+                self.assertGreater(int(resp.headers.get("Content-Length", "0")), 0)
                 self.assertEqual(len(resp.read()), 0)
+
+            # HEAD /unknown -> 404
+            req = urllib.request.Request(f"{base_url}/unknown", method="HEAD")
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req)
+            self.assertEqual(ctx.exception.code, 404)
 
     def test_http_concurrent_scrapes(self):
         """

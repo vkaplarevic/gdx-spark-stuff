@@ -8,7 +8,7 @@ import threading
 import time
 import urllib.parse
 from http.server import ThreadingHTTPServer
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Union
 from prometheus_client import CollectorRegistry, GCCollector, PlatformCollector, ProcessCollector
 from prometheus_client.core import GaugeMetricFamily, Metric
 from prometheus_client.exposition import MetricsHandler as PromMetricsHandler, choose_encoder
@@ -113,6 +113,15 @@ class DGXMetricsCollector:
         return families
 
 
+ROOT_DOC = (
+    "DGX Extensible System & GPU Prometheus Metrics Exporter\n\n"
+    "Endpoints:\n"
+    "  GET  /metrics  - Prometheus exposition format metrics\n"
+    "  HEAD /metrics  - Probe headers\n"
+    "  GET  /healthz  - Health check endpoint\n"
+)
+
+
 class MetricsHandler(PromMetricsHandler):
     """
     HTTP request handler subclassing prometheus_client's MetricsHandler
@@ -122,18 +131,9 @@ class MetricsHandler(PromMetricsHandler):
     active_collectors: List[BaseCollector] = []
 
     @property
-    def current_registry(self) -> Optional[CollectorRegistry]:
-        val = getattr(self.server, "registry", None)
-        if val is not None:
-            return val
-        return getattr(self, "registry", None)
-
-    @property
     def current_active_collectors(self) -> List[BaseCollector]:
         val = getattr(self.server, "active_collectors", None)
-        if val is not None:
-            return val
-        return getattr(self, "active_collectors", [])
+        return val if val is not None else getattr(self, "active_collectors", [])
 
     @classmethod
     def factory(cls, registry: CollectorRegistry, active_collectors: Optional[List[BaseCollector]] = None) -> type:
@@ -146,69 +146,53 @@ class MetricsHandler(PromMetricsHandler):
             },
         )
 
-    def _clean_path(self) -> str:
-        parsed = urllib.parse.urlsplit(self.path).path
-        return parsed.rstrip("/") or "/"
+    def _send(self, body: Union[bytes, str, Dict[str, Any]], *, head_only: bool = False) -> None:
+        if isinstance(body, dict):
+            payload, content_type = json.dumps(body).encode("utf-8"), "application/json"
+        elif isinstance(body, str):
+            payload, content_type = body.encode("utf-8"), "text/plain; charset=utf-8"
+        else:
+            payload, content_type = body, "application/octet-stream"
 
-    def do_HEAD(self) -> None:
-        """Handle HEAD requests for health checks and probe verifications."""
-        path = self._clean_path()
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        if not head_only:
+            self.wfile.write(payload)
+
+    def _dispatch(self, *, head_only: bool) -> None:
+        path = urllib.parse.urlsplit(self.path).path.rstrip("/") or "/"
         if path == "/metrics":
-            _, content_type = choose_encoder(self.headers.get("Accept"))
-            self.send_response(200)
-            self.send_header("Content-Type", content_type)
-            self.end_headers()
+            if head_only:
+                _, content_type = choose_encoder(self.headers.get("Accept"))
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.end_headers()
+            else:
+                super().do_GET()
         elif path in ("/healthz", "/health"):
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
+            names = [c.name for c in self.current_active_collectors]
+            self._send(
+                {
+                    "status": "healthy",
+                    "collectors": names,
+                    "active_collectors": names,
+                    "timestamp": time.time(),
+                },
+                head_only=head_only,
+            )
         elif path == "/":
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
-            self.end_headers()
+            self._send(ROOT_DOC, head_only=head_only)
         else:
             self.send_error(404)
 
+    def do_HEAD(self) -> None:
+        """Handle HEAD requests for health checks and probe verifications."""
+        self._dispatch(head_only=True)
+
     def do_GET(self) -> None:
-        path = self._clean_path()
-        if path == "/metrics":
-            # Delegate to prometheus_client's handler for negotiation, gzip, name[] filtering
-            return super().do_GET()
-        if path in ("/healthz", "/health"):
-            return self._handle_health()
-        if path == "/":
-            return self._handle_root()
-        self.send_error(404)
-
-    def _handle_health(self) -> None:
-        collectors_list = self.current_active_collectors
-        collector_names = [c.name for c in collectors_list]
-        health_data = {
-            "status": "healthy",
-            "collectors": collector_names,
-            "active_collectors": collector_names,
-            "timestamp": time.time(),
-        }
-        payload = json.dumps(health_data).encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(payload)))
-        self.end_headers()
-        self.wfile.write(payload)
-
-    def _handle_root(self) -> None:
-        doc = (
-            "DGX Extensible System & GPU Prometheus Metrics Exporter\n\n"
-            "Endpoints:\n"
-            "  GET  /metrics  - Prometheus exposition format metrics\n"
-            "  HEAD /metrics  - Probe headers\n"
-            "  GET  /healthz  - Health check endpoint\n"
-        ).encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
-        self.send_header("Content-Length", str(len(doc)))
-        self.end_headers()
-        self.wfile.write(doc)
+        self._dispatch(head_only=False)
 
     def log_message(self, format: str, *args: Any) -> None:
         logger.debug("%s - - [%s] %s", self.client_address[0], self.log_date_time_string(), format % args)
