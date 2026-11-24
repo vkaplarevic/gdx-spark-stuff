@@ -86,6 +86,11 @@ services:
       # Configuration Bind Mount:
       # Allows modifying server port, log levels, or enabling/disabling collectors without rebuilding
       - ./metrics_collector/config.yaml:/app/config.yaml:ro
+
+      # Host Docker & Prometheus Storage Mounts (Read-Only):
+      # Allows the disk_usage collector to measure host disk usage for Docker and Prometheus files
+      - /var/lib/docker:/host/var/lib/docker:ro
+      - prometheus_data:/host/var/lib/prometheus:ro
     # NOTE: GPU device reservations (NVIDIA Container Toolkit / CDI) are defined
     # in 'docker-compose.gpu.yaml' so this base configuration runs safely on any host.
     depends_on:

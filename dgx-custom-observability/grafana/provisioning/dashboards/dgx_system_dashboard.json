@@ -640,8 +640,45 @@
       "type": "table"
     },
     {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": {
+            "axisCenteredZero": false,
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "lineInterpolation": "smooth",
+            "lineWidth": 2
+          },
+          "unit": "bytes"
+        }
+      },
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 51 },
+      "id": 36,
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom" }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "expr": "dgx_disk_usage_bytes{host=\"$host\", target=\"docker\"}",
+          "legendFormat": "Docker ({{path}})",
+          "refId": "A"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "expr": "dgx_disk_usage_bytes{host=\"$host\", target=\"prometheus\"}",
+          "legendFormat": "Prometheus ({{path}})",
+          "refId": "B"
+        }
+      ],
+      "title": "Specific HD Metrics",
+      "type": "timeseries"
+    },
+    {
       "collapsed": false,
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 51 },
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 59 },
       "id": 102,
       "title": "Exporter Health",
       "type": "row"
@@ -669,7 +706,7 @@
           }
         }
       },
-      "gridPos": { "h": 6, "w": 6, "x": 0, "y": 52 },
+      "gridPos": { "h": 6, "w": 6, "x": 0, "y": 60 },
       "id": 21,
       "options": {
         "colorMode": "background",
@@ -720,7 +757,7 @@
           }
         }
       },
-      "gridPos": { "h": 6, "w": 6, "x": 6, "y": 52 },
+      "gridPos": { "h": 6, "w": 6, "x": 6, "y": 60 },
       "id": 22,
       "options": {
         "alignValue": "center",
@@ -756,7 +793,7 @@
           "unit": "s"
         }
       },
-      "gridPos": { "h": 6, "w": 6, "x": 12, "y": 52 },
+      "gridPos": { "h": 6, "w": 6, "x": 12, "y": 60 },
       "id": 23,
       "options": {
         "legend": { "displayMode": "table", "placement": "bottom" }
@@ -783,7 +820,7 @@
           }
         }
       },
-      "gridPos": { "h": 6, "w": 6, "x": 18, "y": 52 },
+      "gridPos": { "h": 6, "w": 6, "x": 18, "y": 60 },
       "id": 24,
       "options": {
         "cellHeight": "sm",
@@ -875,5 +912,5 @@
   "timezone": "browser",
   "title": "DGX System & GPU Telemetry",
   "uid": "dgx-system-telemetry",
-  "version": 3
+  "version": 4
 }

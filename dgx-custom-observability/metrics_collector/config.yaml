@@ -8,3 +8,13 @@ logging:
 collectors:
   gpu:
     enabled: true
+  disk_usage:
+    enabled: true
+    cache_ttl_seconds: 60
+    paths:
+      docker:
+        - /host/var/lib/docker
+        - /var/lib/docker
+      prometheus:
+        - /host/var/lib/prometheus
+        - /var/lib/prometheus

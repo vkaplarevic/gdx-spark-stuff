@@ -18,6 +18,14 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "gpu": {
             "enabled": True,
         },
+        "disk_usage": {
+            "enabled": True,
+            "cache_ttl_seconds": 60.0,
+            "paths": {
+                "docker": ["/host/var/lib/docker", "/var/lib/docker"],
+                "prometheus": ["/host/var/lib/prometheus", "/var/lib/prometheus"],
+            },
+        },
     },
 }
 
