@@ -92,6 +92,8 @@ class DGXMetricsCollector:
         )
 
         with self.lock:
+            # Run custom collectors (defined under src/collectors/) under a shared lock
+            # to isolate failures, avoid races with shutdown, and record scrape meta-metrics.
             for collector in self.active_collectors:
                 start = time.perf_counter()
                 try:
