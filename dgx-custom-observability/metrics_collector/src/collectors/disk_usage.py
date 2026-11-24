@@ -32,17 +32,28 @@ def _display_path(resolved_path: str) -> str:
     return resolved_path
 
 
+def _stat_disk_bytes(st: os.stat_result) -> int:
+    """Return actual allocated disk bytes (512-byte blocks, matching `du`), falling back to st_size."""
+    blocks = getattr(st, "st_blocks", None)
+    if blocks is not None:
+        return int(blocks) * 512
+    return int(st.st_size)
+
+
 def calculate_path_size_bytes(root_path: str) -> int:
     """
-    Calculate total size in bytes of a file or directory tree without following symlinks.
-    Deduplicates hardlinked files by (st_dev, st_ino) and tolerates transient
-    PermissionError/FileNotFoundError entries during traversal.
+    Calculate actual on-disk size in bytes of a file or directory tree, matching `du -x`.
+    Uses allocated disk blocks (`st_blocks * 512`) so sparse files do not inflate totals,
+    stays on the same filesystem (`st_dev == root_dev`) to avoid crossing into container
+    overlay/tmpfs/proc mounts, skips symlinks, deduplicates hardlinks by `(st_dev, st_ino)`,
+    and tolerates transient PermissionError/FileNotFoundError entries during traversal.
     """
     root_stat = os.lstat(root_path)
+    root_dev = root_stat.st_dev
     if not os.path.isdir(root_path):
-        return int(root_stat.st_size)
+        return _stat_disk_bytes(root_stat)
 
-    total_bytes = 0
+    total_bytes = _stat_disk_bytes(root_stat)
     seen_inodes: Set[Tuple[int, int]] = set()
     stack: List[str] = [root_path]
 
@@ -54,16 +65,19 @@ def calculate_path_size_bytes(root_path: str) -> int:
                     try:
                         if entry.is_symlink():
                             continue
+                        st = entry.stat(follow_symlinks=False)
+                        if st.st_dev != root_dev:
+                            continue
                         if entry.is_dir(follow_symlinks=False):
+                            total_bytes += _stat_disk_bytes(st)
                             stack.append(entry.path)
                         elif entry.is_file(follow_symlinks=False):
-                            st = entry.stat(follow_symlinks=False)
                             if st.st_nlink > 1:
                                 inode_key = (st.st_dev, st.st_ino)
                                 if inode_key in seen_inodes:
                                     continue
                                 seen_inodes.add(inode_key)
-                            total_bytes += st.st_size
+                            total_bytes += _stat_disk_bytes(st)
                     except (PermissionError, FileNotFoundError, OSError) as exc:
                         logger.debug("Skipping inaccessible entry '%s': %s", entry.path, exc)
                         continue

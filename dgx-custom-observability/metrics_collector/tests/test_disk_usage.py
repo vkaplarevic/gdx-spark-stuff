@@ -4,12 +4,13 @@ import os
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from metrics_collector.src.collectors.disk_usage import (
     DEFAULT_CACHE_TTL_SECONDS,
     DiskUsageCollector,
     _display_path,
+    _stat_disk_bytes,
     calculate_path_size_bytes,
 )
 from metrics_collector.src.core.collector import CollectorUnavailable
@@ -65,8 +66,65 @@ class TestDiskUsageCollector(IsolatedGlobalsMixin, unittest.TestCase):
             loop_link = os.path.join(subdir, "loop")
             os.symlink(tmpdir, loop_link)
 
-            self.assertEqual(calculate_path_size_bytes(tmpdir), 350)
-            self.assertEqual(calculate_path_size_bytes(file_a), 100)
+            expected_dir_bytes = (
+                _stat_disk_bytes(os.lstat(tmpdir))
+                + _stat_disk_bytes(os.lstat(subdir))
+                + _stat_disk_bytes(os.lstat(file_a))
+                + _stat_disk_bytes(os.lstat(file_b))
+            )
+            self.assertEqual(calculate_path_size_bytes(tmpdir), expected_dir_bytes)
+            self.assertEqual(calculate_path_size_bytes(file_a), _stat_disk_bytes(os.lstat(file_a)))
+
+    def test_sparse_file_uses_allocated_blocks_not_apparent_size(self):
+        """Verify sparse files report actual allocated disk blocks rather than huge apparent st_size."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sparse_file = os.path.join(tmpdir, "sparse.img")
+            with open(sparse_file, "wb") as f:
+                f.truncate(100 * 1024 * 1024)  # 100 MiB apparent size, 0 allocated blocks
+
+            self.assertEqual(os.lstat(sparse_file).st_size, 100 * 1024 * 1024)
+            self.assertEqual(calculate_path_size_bytes(sparse_file), 0)
+
+    def test_cross_device_mount_point_is_skipped(self):
+        """Verify subdirectories on a different filesystem (st_dev) are not traversed (like du -x)."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root_stat = os.lstat(tmpdir)
+            real_file = os.path.join(tmpdir, "real.bin")
+            with open(real_file, "wb") as f:
+                f.write(b"a" * 4096)
+            real_stat = os.lstat(real_file)
+
+            fake_mount_entry = MagicMock()
+            fake_mount_entry.path = os.path.join(tmpdir, "merged")
+            fake_mount_entry.is_symlink.return_value = False
+            fake_mount_entry.is_dir.return_value = True
+            fake_mount_entry.is_file.return_value = False
+            fake_mount_stat = MagicMock()
+            fake_mount_stat.st_dev = root_stat.st_dev + 999
+            fake_mount_stat.st_blocks = 100000
+            fake_mount_entry.stat.return_value = fake_mount_stat
+
+            real_scandir = os.scandir
+
+            class WrappedScandir:
+                def __init__(self, path):
+                    self._path = path
+                    self._cm = real_scandir(path)
+
+                def __enter__(self):
+                    entries = list(self._cm.__enter__())
+                    if self._path == tmpdir:
+                        entries.append(fake_mount_entry)
+                    return iter(entries)
+
+                def __exit__(self, *args):
+                    return self._cm.__exit__(*args)
+
+            with patch("metrics_collector.src.collectors.disk_usage.os.scandir", side_effect=WrappedScandir):
+                measured = calculate_path_size_bytes(tmpdir)
+
+            expected = _stat_disk_bytes(root_stat) + _stat_disk_bytes(real_stat)
+            self.assertEqual(measured, expected)
 
     def test_collect_docker_and_prometheus_with_candidate_fallback(self):
         """Verify collector resolves candidate lists and emits docker and prometheus metrics."""
@@ -96,8 +154,10 @@ class TestDiskUsageCollector(IsolatedGlobalsMixin, unittest.TestCase):
             self.assertEqual(fam.name, "dgx_disk_usage_bytes")
 
             samples_by_target = {s.labels["target"]: (s.labels["path"], s.value) for s in fam.samples}
-            self.assertEqual(samples_by_target["docker"], (docker_dir, 1024.0))
-            self.assertEqual(samples_by_target["prometheus"], (prometheus_dir, 512.0))
+            expected_docker = float(calculate_path_size_bytes(docker_dir))
+            expected_prometheus = float(calculate_path_size_bytes(prometheus_dir))
+            self.assertEqual(samples_by_target["docker"], (docker_dir, expected_docker))
+            self.assertEqual(samples_by_target["prometheus"], (prometheus_dir, expected_prometheus))
 
     def test_partial_availability_emits_existing_target_and_logs_missing_once(self):
         """Verify missing target is omitted cleanly while existing targets are still emitted."""
@@ -124,7 +184,7 @@ class TestDiskUsageCollector(IsolatedGlobalsMixin, unittest.TestCase):
             samples = fams1[0].samples
             self.assertEqual(len(samples), 1)
             self.assertEqual(samples[0].labels["target"], "docker")
-            self.assertEqual(samples[0].value, 200.0)
+            self.assertEqual(samples[0].value, float(calculate_path_size_bytes(docker_dir)))
 
             # Second scrape should not spam the missing-target warning
             with self.assertNoLogs("collector.disk_usage", level="WARNING"):
@@ -152,7 +212,8 @@ class TestDiskUsageCollector(IsolatedGlobalsMixin, unittest.TestCase):
             os.makedirs(docker_dir)
             data_file = os.path.join(docker_dir, "blob")
             with open(data_file, "wb") as f:
-                f.write(b"a" * 100)
+                f.write(b"a" * 4096)
+            size_1 = float(calculate_path_size_bytes(docker_dir))
 
             collector = DiskUsageCollector(
                 config={
@@ -163,28 +224,32 @@ class TestDiskUsageCollector(IsolatedGlobalsMixin, unittest.TestCase):
 
             with patch("metrics_collector.src.collectors.disk_usage.time.monotonic", return_value=1000.0):
                 fams1 = list(collector.collect())
-            self.assertEqual(fams1[0].samples[0].value, 100.0)
+            self.assertEqual(fams1[0].samples[0].value, size_1)
 
-            # Mutate file on disk; within TTL should still return cached 100.0
+            # Mutate file on disk; within TTL should still return cached size_1
             with open(data_file, "wb") as f:
-                f.write(b"a" * 400)
+                f.write(b"a" * 16384)
+            size_2 = float(calculate_path_size_bytes(docker_dir))
+            self.assertGreater(size_2, size_1)
 
             with patch("metrics_collector.src.collectors.disk_usage.time.monotonic", return_value=1030.0):
                 fams2 = list(collector.collect())
-            self.assertEqual(fams2[0].samples[0].value, 100.0)
+            self.assertEqual(fams2[0].samples[0].value, size_1)
 
-            # After TTL expires, should pick up 400.0
+            # After TTL expires, should pick up size_2
             with patch("metrics_collector.src.collectors.disk_usage.time.monotonic", return_value=1061.0):
                 fams3 = list(collector.collect())
-            self.assertEqual(fams3[0].samples[0].value, 400.0)
+            self.assertEqual(fams3[0].samples[0].value, size_2)
 
             # close() clears cache so next collect re-reads immediately
             with open(data_file, "wb") as f:
-                f.write(b"a" * 700)
+                f.write(b"a" * 32768)
+            size_3 = float(calculate_path_size_bytes(docker_dir))
+            self.assertGreater(size_3, size_2)
             collector.close()
             with patch("metrics_collector.src.collectors.disk_usage.time.monotonic", return_value=1062.0):
                 fams4 = list(collector.collect())
-            self.assertEqual(fams4[0].samples[0].value, 700.0)
+            self.assertEqual(fams4[0].samples[0].value, size_3)
 
     def test_invalid_cache_ttl_falls_back_to_default(self):
         """Verify invalid cache_ttl_seconds logs warning and uses default."""
