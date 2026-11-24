@@ -81,8 +81,15 @@ providers:
     options:
       path: /etc/grafana/provisioning/dashboards
 ```
-* **Auto-Reload**: Changes to JSON dashboard files in this directory are detected and applied within 15 seconds.
+* **Auto-Reload (Hot-Swap)**: Because `./grafana/provisioning` is bind-mounted into the container (`./grafana/provisioning:/etc/grafana/provisioning:ro` in `docker-compose.yaml`), adding, editing, or deleting `.json` dashboard files in `grafana/provisioning/dashboards/` is detected and applied automatically within 15 seconds — **no Docker image rebuild or container restart required**.
 * **UI Updates Allowed**: Modifications made in the Grafana UI can be saved.
+
+### Adding a New Dashboard (Hot-Swap)
+1. Place a new `.json` dashboard file in `grafana/provisioning/dashboards/` with a unique `uid` and `title` so it does not collide with existing dashboards.
+2. Optionally run `make check-dashboards` to verify JSON syntax and metric naming conventions.
+3. Wait up to 15 seconds and refresh the Grafana UI — the new dashboard appears automatically.
+
+> **Note:** Automatic hot-reload applies only to `.json` dashboard files. If you modify `provisioning/dashboards/dashboards.yaml` or `provisioning/datasources/prometheus.yaml`, apply the change by calling Grafana's provisioning reload API (`POST /api/admin/provisioning/dashboards/reload`) or running `docker compose restart grafana` (no image rebuild needed).
 
 ---
 
