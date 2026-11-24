@@ -50,6 +50,125 @@ In the DGX Custom Observability stack:
 | `/metrics` | `GET` | Standard Prometheus exposition format. Supports content negotiation (OpenMetrics / Prometheus text 0.0.4), Gzip compression, and selective metric filtering via `?name[]=<metric_name>`. |
 | `/healthz` | `GET` | Health check returning a JSON payload with overall status (`healthy` / `degraded`), uptime, and active collector registrations. |
 
+### Core Collector Class Diagram
+
+The collector subsystem centers on `BaseCollector` (`src/core/collector.py`), which concrete collectors implement, and `DGXMetricsCollector` (`src/main.py`), which orchestrates scrapes on behalf of `prometheus_client.CollectorRegistry`.
+
+```mermaid
+classDiagram
+    class Collector {
+        <<prometheus_client>>
+        +collect()* Iterable~Metric~
+        +describe() Iterable~Metric~
+    }
+
+    class CollectorRegistry {
+        <<prometheus_client>>
+        +register(collector)
+        +collect() Iterable~Metric~
+    }
+
+    class BaseCollector {
+        <<abstract>>
+        +str name
+        +Dict~str, Any~ config
+        +bool enabled
+        +Logger logger
+        +__init__(name: str, config: Dict~str, Any~ = None)
+        +collect()* Iterable~Metric~
+        +describe() Iterable~Metric~
+        +close() None
+    }
+
+    class CollectorUnavailable {
+        <<exception>>
+    }
+
+    class DGXMetricsCollector {
+        +List~BaseCollector~ active_collectors
+        +Lock lock
+        +str version
+        +__init__(active_collectors: List~BaseCollector~, lock: Lock, version: str = "0.1.0")
+        +describe() Iterable~Metric~
+        +collect() Iterable~Metric~
+    }
+
+    class GPUCollector {
+        +collect() Iterable~Metric~
+        +describe() Iterable~Metric~
+        +close() None
+    }
+
+    class DiskUsageCollector {
+        +collect() Iterable~Metric~
+        +describe() Iterable~Metric~
+        +close() None
+    }
+
+    class MetricsHandler {
+        +CollectorRegistry registry
+        +List~BaseCollector~ active_collectors
+        +do_GET() None
+        +do_HEAD() None
+    }
+
+    Collector <|-- BaseCollector : inherits
+    BaseCollector <|-- GPUCollector : implements
+    BaseCollector <|-- DiskUsageCollector : implements
+    BaseCollector ..> CollectorUnavailable : raises on missing backend
+
+    CollectorRegistry o-- DGXMetricsCollector : registers & scrapes
+    MetricsHandler --> CollectorRegistry : serves /metrics via
+    DGXMetricsCollector o-- "0..*" BaseCollector : orchestrates collect() & describe()
+    DGXMetricsCollector ..> CollectorUnavailable : catches
+```
+
+> **Note on `close()` ownership**: Unlike `collect()` and `describe()`, which are invoked by `DGXMetricsCollector`, `close()` is called by `run_server()` (`src/main.py`) during graceful daemon shutdown while holding the same `collection_lock` shared with `DGXMetricsCollector`.
+
+### `BaseCollector` Interface & Lifecycle (`src/core/collector.py`)
+
+`BaseCollector` inherits from `prometheus_client.registry.Collector` and `abc.ABC`. It defines the contract that every telemetry collector plugin must satisfy.
+
+#### Constructor & Instance Attributes
+```python
+def __init__(self, name: str, config: Dict[str, Any] = None)
+```
+* **`name: str`**: Unique collector identifier (matching its `@register_collector("<name>")` key). Used as the `collector` label on `dgx_scrape_collector_success` and `dgx_scrape_collector_duration_seconds`, in `/healthz`, and in log messages.
+* **`config: Dict[str, Any]`**: Collector-specific configuration dictionary loaded from `config.yaml` (defaults to `{}`).
+* **`enabled: bool`**: Derived from `self.config.get("enabled", True)` (also checked by `build_collectors()` before instantiation).
+* **`logger: logging.Logger`**: Scoped logger initialized as `logging.getLogger(f"collector.{name}")`.
+* **`CollectorUnavailable(Exception)`**: Companion exception raised when a collector's backend is legitimately absent on the host (e.g., no NVIDIA driver/GPU or no monitored disk paths), distinguishing expected unavailability from unexpected runtime bugs.
+
+#### Method Details
+
+##### 1. `collect(self) -> Iterable[Metric]` *(abstract, required)*
+Collects live telemetry and yields `prometheus_client.core.Metric` family objects (`GaugeMetricFamily`, `CounterMetricFamily`, `InfoMetricFamily`, etc.) populated with current samples.
+
+* **Who calls it & when**: Triggered on every `GET /metrics` HTTP scrape. `MetricsHandler` delegates to `CollectorRegistry.collect()`, which calls `DGXMetricsCollector.collect()`.
+* **Thread safety**: Because `ThreadingHTTPServer` serves concurrent requests on separate threads, `DGXMetricsCollector.collect()` acquires `self.lock` (`collection_lock`) before iterating over `self.active_collectors`. This prevents concurrent scrapes from racing inside collector state (e.g., NVML calls or TTL caches) or colliding with shutdown cleanup.
+* **Timing & error isolation**: `DGXMetricsCollector.collect()` wraps each `list(collector.collect())` call with `time.perf_counter()` and a `try / except` block:
+  * **Success**: Extends the response with the yielded metric families and records `dgx_scrape_collector_success{collector="<name>"} = 1.0`.
+  * **`CollectorUnavailable`**: Logs at `DEBUG` level (preventing log spam on hosts without that hardware/path), omits the collector's metrics, and sets `dgx_scrape_collector_success = 0.0`.
+  * **Any other `Exception`**: Logs the full stack trace via `logger.exception(...)`, isolates the failure so other collectors still report, and sets `dgx_scrape_collector_success = 0.0`.
+  * Always records `dgx_scrape_collector_duration_seconds{collector="<name>"}`.
+* **Examples**: `GPUCollector.collect()` queries cached NVML handles (falling back to `nvidia-smi` CLI, or raising `CollectorUnavailable`); `DiskUsageCollector.collect()` returns TTL-cached directory sizes or traverses configured host paths.
+
+##### 2. `describe(self) -> Iterable[Metric]` *(optional, defaults to `return []`)*
+Yields empty `Metric` family definitions (metric name, help text, type, and label names—without sample values) declaring the static metrics a collector can produce.
+
+* **Who calls it & when**:
+  * Part of the `prometheus_client.registry.Collector` protocol. When `registry.register(DGXMetricsCollector(...))` runs at startup in `run_server()`, `CollectorRegistry` invokes `DGXMetricsCollector.describe()` to register metric names and check for naming collisions without executing a live `collect()` scrape (especially since `CollectorRegistry(auto_describe=False)` is used).
+  * `DGXMetricsCollector.describe()` yields its own exporter health families (`dgx_exporter_build_info`, `dgx_scrape_collector_success`, `dgx_scrape_collector_duration_seconds`) and then forwards to every active collector via `yield from collector.describe()`.
+  * Also used for metric schema introspection and unit tests.
+* **Examples**: `GPUCollector.describe()` yields `dgx_gpu_info` plus every metric in `GPU_METRIC_SPECS`; `DiskUsageCollector.describe()` yields `dgx_disk_usage_bytes`.
+
+##### 3. `close(self) -> None` *(optional, defaults to no-op `pass`)*
+Releases long-lived resources held by the collector (native library handles, cached state, open descriptors) when the exporter stops. Implementations should be idempotent and safe to call even if initialization was partial.
+
+* **Who calls it & when**: Called by `run_server()` (`src/main.py`) in its `finally:` block during graceful shutdown (`SIGTERM`, `SIGINT`, or `KeyboardInterrupt`), after `server.serve_forever()` exits and `server.server_close()` completes.
+* **Concurrency & fault tolerance**: `run_server()` acquires the same `collection_lock` used by `DGXMetricsCollector.collect()` before calling `collector.close()` on each collector, ensuring no in-flight scrape is still accessing native resources (such as NVML handles) during teardown. Each `close()` call is wrapped in `try / except` so a cleanup error in one collector never blocks others from closing.
+* **Examples**: `GPUCollector.close()` clears cached device handles and calls `pynvml.nvmlShutdown()`; `DiskUsageCollector.close()` clears its measurement cache and missing-target tracking state.
+
 ---
 
 ## 3. Exported Metrics Reference

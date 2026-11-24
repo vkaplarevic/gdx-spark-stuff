@@ -1,0 +1,1 @@
+* when adding a new custom collector (in src/collectors) always ensure to update class diagram in README.md
