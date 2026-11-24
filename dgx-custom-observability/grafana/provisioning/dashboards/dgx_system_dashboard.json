@@ -435,6 +435,213 @@
     {
       "collapsed": false,
       "gridPos": { "h": 1, "w": 24, "x": 0, "y": 34 },
+      "id": 103,
+      "title": "Harddisk Metrics",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": {
+            "axisCenteredZero": false,
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "lineInterpolation": "smooth",
+            "lineWidth": 2
+          },
+          "unit": "bytes"
+        }
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 35 },
+      "id": 31,
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom" }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "expr": "node_filesystem_size_bytes{host=\"$host\", fstype!~\"tmpfs|fuse\\\\.lxcfs|squashfs|vfat|overlay\"}",
+          "legendFormat": "Size {{mountpoint}} ({{device}})",
+          "refId": "A"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "expr": "node_filesystem_avail_bytes{host=\"$host\", fstype!~\"tmpfs|fuse\\\\.lxcfs|squashfs|vfat|overlay\"}",
+          "legendFormat": "Avail {{mountpoint}} ({{device}})",
+          "refId": "B"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "expr": "node_filesystem_free_bytes{host=\"$host\", fstype!~\"tmpfs|fuse\\\\.lxcfs|squashfs|vfat|overlay\"}",
+          "legendFormat": "Free {{mountpoint}} ({{device}})",
+          "refId": "C"
+        }
+      ],
+      "title": "Filesystem Capacity",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": {
+            "axisCenteredZero": false,
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "lineInterpolation": "smooth",
+            "lineWidth": 2
+          },
+          "unit": "Bps"
+        }
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 35 },
+      "id": 32,
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom" }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "expr": "rate(node_disk_read_bytes_total{host=\"$host\", device!~\"loop.*|ram.*|dm-.*\"}[$__rate_interval])",
+          "legendFormat": "Read {{device}}",
+          "refId": "A"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "expr": "rate(node_disk_written_bytes_total{host=\"$host\", device!~\"loop.*|ram.*|dm-.*\"}[$__rate_interval])",
+          "legendFormat": "Write {{device}}",
+          "refId": "B"
+        }
+      ],
+      "title": "Disk Throughput (Read / Write)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": {
+            "axisCenteredZero": false,
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "lineInterpolation": "smooth",
+            "lineWidth": 2
+          },
+          "unit": "iops"
+        }
+      },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 43 },
+      "id": 33,
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom" }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "expr": "rate(node_disk_reads_completed_total{host=\"$host\", device!~\"loop.*|ram.*|dm-.*\"}[$__rate_interval])",
+          "legendFormat": "Read IOPS {{device}}",
+          "refId": "A"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "expr": "rate(node_disk_writes_completed_total{host=\"$host\", device!~\"loop.*|ram.*|dm-.*\"}[$__rate_interval])",
+          "legendFormat": "Write IOPS {{device}}",
+          "refId": "B"
+        }
+      ],
+      "title": "Disk IOPS (Reads / Writes Completed)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": {
+            "axisCenteredZero": false,
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "lineInterpolation": "smooth",
+            "lineWidth": 2
+          },
+          "unit": "s"
+        }
+      },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 43 },
+      "id": 34,
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom" }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "expr": "rate(node_disk_read_time_seconds_total{host=\"$host\", device!~\"loop.*|ram.*|dm-.*\"}[$__rate_interval])",
+          "legendFormat": "Read Time {{device}}",
+          "refId": "A"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "expr": "rate(node_disk_write_time_seconds_total{host=\"$host\", device!~\"loop.*|ram.*|dm-.*\"}[$__rate_interval])",
+          "legendFormat": "Write Time {{device}}",
+          "refId": "B"
+        }
+      ],
+      "title": "Disk I/O Time (Read / Write)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "displayMode": "auto",
+            "inspect": false
+          }
+        }
+      },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 43 },
+      "id": 35,
+      "options": {
+        "cellHeight": "sm",
+        "footer": { "countRows": false, "fields": "", "reducer": ["sum"], "show": false },
+        "showHeader": true
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "expr": "node_nvme_info{host=\"$host\"}",
+          "format": "table",
+          "instant": true,
+          "refId": "A"
+        }
+      ],
+      "title": "NVMe Inventory",
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "Value": true,
+              "__name__": true,
+              "instance": true,
+              "job": true
+            },
+            "indexByName": {},
+            "renameByName": {}
+          }
+        }
+      ],
+      "type": "table"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 51 },
       "id": 102,
       "title": "Exporter Health",
       "type": "row"
@@ -462,7 +669,7 @@
           }
         }
       },
-      "gridPos": { "h": 6, "w": 6, "x": 0, "y": 35 },
+      "gridPos": { "h": 6, "w": 6, "x": 0, "y": 52 },
       "id": 21,
       "options": {
         "colorMode": "background",
@@ -513,7 +720,7 @@
           }
         }
       },
-      "gridPos": { "h": 6, "w": 6, "x": 6, "y": 35 },
+      "gridPos": { "h": 6, "w": 6, "x": 6, "y": 52 },
       "id": 22,
       "options": {
         "alignValue": "center",
@@ -549,7 +756,7 @@
           "unit": "s"
         }
       },
-      "gridPos": { "h": 6, "w": 6, "x": 12, "y": 35 },
+      "gridPos": { "h": 6, "w": 6, "x": 12, "y": 52 },
       "id": 23,
       "options": {
         "legend": { "displayMode": "table", "placement": "bottom" }
@@ -576,7 +783,7 @@
           }
         }
       },
-      "gridPos": { "h": 6, "w": 6, "x": 18, "y": 35 },
+      "gridPos": { "h": 6, "w": 6, "x": 18, "y": 52 },
       "id": 24,
       "options": {
         "cellHeight": "sm",
@@ -668,5 +875,5 @@
   "timezone": "browser",
   "title": "DGX System & GPU Telemetry",
   "uid": "dgx-system-telemetry",
-  "version": 2
+  "version": 3
 }
