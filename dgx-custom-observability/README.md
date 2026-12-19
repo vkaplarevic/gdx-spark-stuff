@@ -85,10 +85,12 @@ If Docker daemon reports `failed to discover GPU vendor from CDI: no known GPU v
 
 | Service | Host Port | Target / Endpoint | Credentials | Purpose |
 | :--- | :--- | :--- | :--- | :--- |
-| **Grafana UI** | `3000` | `http://<dgx-ip>:3000` | `admin` / `admin` | Real-time dashboards (Prometheus pre-provisioned) |
+| **Grafana UI** | `3000` | `http://<dgx-ip>:3000` | None (anonymous `Admin`) | Real-time dashboards (Prometheus pre-provisioned) |
 | **Prometheus TSDB** | `9090` | `http://<dgx-ip>:9090` | None | Time-series query engine & scrape targets |
 | **Metrics Collector** | `8000` | `http://<dgx-ip>:8000/metrics`<br>`http://<dgx-ip>:8000/healthz` | None | DGX GPU hardware metrics & exporter health |
 | **Node Exporter** | `9100` | `http://<dgx-ip>:9100/metrics` | None | Host OS, CPU, RAM, disk, & textfile metrics |
+
+> **Note (Local Network Only):** Authentication is disabled on the Grafana instance (`GF_AUTH_ANONYMOUS_ENABLED=true` with `Admin` role, login form and basic auth disabled) for frictionless access within a trusted local network. Do **not** expose port `3000` directly to public or untrusted networks without re-enabling authentication.
 
 ---
 

@@ -13,7 +13,7 @@ Grafana provides the web-based visualization frontend for the entire platform. I
 In the DGX Custom Observability stack:
 * **Turnkey Provisioning**: Automatically configures the Prometheus datasource and loads pre-built dashboards at boot—no manual UI import or setup required.
 * **Unified Single Pane of Glass**: Integrates hardware accelerator metrics from `metrics-collector` (`dgx_gpu_*`) with operating system metrics from `node-exporter` (`node_*`).
-* **Interactive UI**: Accessible on port `3000` (`http://<dgx-ip>:3000`) with default credentials `admin` / `admin`.
+* **Interactive UI**: Accessible on port `3000` (`http://<dgx-ip>:3000`) with authentication disabled (anonymous `Admin` access for local network use).
 * **Automated CI/CD Validation**: Dashboards are tested against metric conventions and syntax using `scripts/check_dashboards.py` (via `make check-dashboards`).
 
 ```
@@ -146,8 +146,9 @@ PROMETHEUS_URL=http://localhost:9090 python scripts/check_dashboards.py
 
 ### Accessing Grafana
 * **URL**: `http://<your-dgx-ip>:3000`
-* **Default Username**: `admin`
-* **Default Password**: `admin`
+* **Authentication**: Disabled (anonymous `Admin` access enabled)
+
+> **Note:** Authentication is removed because this Grafana instance is intended strictly for trusted local network access. Do not expose port `3000` outside your local network without re-enabling login authentication in `docker-compose.yaml`.
 
 ### Data Persistence
 Grafana persists user sessions, alerts, and runtime configuration in the `grafana_data` named Docker volume. To inspect the mount point on your host:
