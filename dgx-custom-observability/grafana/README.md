@@ -145,10 +145,13 @@ PROMETHEUS_URL=http://localhost:9090 python scripts/check_dashboards.py
 ## 5. Web UI Access & Operations
 
 ### Accessing Grafana
-* **URL**: `http://<your-dgx-ip>:3000`
+* **URL**: `http://<your-dgx-ip>:3000/` *(use the root `/` path, not `/login`)*
 * **Authentication**: Disabled (anonymous `Admin` access enabled)
+* **Default Home Dashboard**: Automatically opens `DGX System & GPU Telemetry` (`GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH`)
 
 > **Note:** Authentication is removed because this Grafana instance is intended strictly for trusted local network access. Do not expose port `3000` outside your local network without re-enabling login authentication in `docker-compose.yaml`.
+>
+> **Troubleshooting ("Welcome to Grafana" blank login box):** Because `GF_AUTH_DISABLE_LOGIN_FORM=true` hides the login inputs on `/login`, navigating directly to `http://<your-dgx-ip>:3000/login` (or having a stale `grafana_session` cookie from before anonymous access was enabled) will show an empty *"Welcome to Grafana"* card. Make sure the container was recreated (`docker compose up -d grafana`), clear cookies for `<your-dgx-ip>` (or test in an incognito window), and navigate to `http://<your-dgx-ip>:3000/`.
 
 ### Data Persistence
 Grafana persists user sessions, alerts, and runtime configuration in the `grafana_data` named Docker volume. To inspect the mount point on your host:

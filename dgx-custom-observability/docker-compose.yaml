@@ -108,10 +108,12 @@ services:
     environment:
       # Disable authentication for trusted local-network-only access
       - GF_AUTH_ANONYMOUS_ENABLED=true
+      - GF_AUTH_ANONYMOUS_ORG_NAME=Main Org.
       - GF_AUTH_ANONYMOUS_ORG_ROLE=Admin
       - GF_AUTH_DISABLE_LOGIN_FORM=true
-      - GF_AUTH_BASIC_ENABLED=false
       - GF_USERS_ALLOW_SIGN_UP=false
+      # Open the provisioned DGX dashboard directly instead of the default "Welcome to Grafana" home page
+      - GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=/etc/grafana/provisioning/dashboards/dgx_system_dashboard.json
     volumes:
       # Named Volume (grafana_data -> /var/lib/grafana):
       # Persists user dashboards, settings, and internal SQLite database across restarts
