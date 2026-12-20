@@ -39,6 +39,8 @@ services:
       - '--storage.tsdb.path=/prometheus'
       # Enables HTTP reload endpoint (POST /-/reload) for zero-downtime config updates
       - '--web.enable-lifecycle'
+      # Enables native OTLP HTTP metrics ingestion endpoint (POST /api/v1/otlp/v1/metrics)
+      - '--web.enable-otlp-receiver'
 
   # ----------------------------------------------------------------------------
   # Node Exporter: Hardware & OS Metrics Collector for Prometheus
